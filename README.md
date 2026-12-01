@@ -36,7 +36,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内依次加入内置 `Username Password Form` 和 `CN Phone SMS Login`，两项都是 `ALTERNATIVE`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.1`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.2`，或跟随大版本滚动标签如 `26`。
 
 ## 短信和手机号
 
@@ -123,23 +123,33 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 
 `GET /realms/{realm}/cn-branding/config` 提供可选的名称、副标题、系统名、Logo 和背景。未配置字段使用内置主题。 [接口契约与 URL 规则](examples/branding-api.md)
 
-默认主题资源和图形验证码从本地加载，中文使用操作系统字体。镜像设置 `LIQUIBASE_ANALYTICS_ENABLED=false`。默认 Realm 未启用短信、第三方身份源或远程品牌图片。启用这些功能后，运行流量由配置决定。E2E 从空库启动前捕获 Keycloak 命名空间内的 DNS，并记录浏览器请求，短信和身份源使用沙盒 Mock。首次构建和测试安装需要拉取各自的依赖。
+登录主题使用 Keycloakify 11.16.4、React、TypeScript、Vite、Tailwind CSS 和 shadcn/ui（Radix）。共享布局参考 shadcn/ui 的 `login-02`，桌面左图右表，900px 及以下显示横幅。常用表单使用 shadcn/ui 组件，其他内置页通过 Keycloakify 的 `DefaultPage` 复用上游逻辑。所有页面共享 `Template.tsx`。项目补齐了 26.8.2 的钱包页面和应用发起的邮箱验证，短信与本地图形码页通过 `KcContextExtensionPerPage` 接入。
+
+主题资源和图形验证码从本地加载，中文使用操作系统字体。镜像设置 `LIQUIBASE_ANALYTICS_ENABLED=false`。默认 Realm 未启用短信或第三方身份源。启用这些功能后，运行流量由配置决定。E2E 从空库启动前捕获 Keycloak 命名空间内的 DNS，并记录浏览器请求，短信和身份源使用沙盒 Mock。首次构建和测试安装需要拉取各自的依赖。
 
 ## 构建、测试与上游升级
 
 ```sh
 docker run --rm -v "$PWD:/workspace" -v keycloak-cn-m2:/root/.m2 -w /workspace \
-  maven:3.9-eclipse-temurin-21 mvn test package
-docker build -t keycloak-cn:test .
-tests/e2e/run-e2e.sh
+  maven:3.9-eclipse-temurin-21 mvn clean test package
+# 本机需 Node 24、JDK 和 Maven
+(cd theme && npm ci && npm run typecheck && npm run build-keycloak-theme)
+mkdir -p verified
+cp spi/target/keycloak-cn-spi.jar theme/dist_keycloak/keycloak-cn-theme.jar verified/
+python3 tests/e2e/verify-providers.py verified LICENSE
+docker build --build-arg PROVIDER_SOURCE=verified --build-context verified=./verified -t keycloak-cn:test .
+E2E_VERIFIED_DIR="$PWD/verified" tests/e2e/run-e2e.sh
 ```
+
+也可单独执行 `docker build -t keycloak-cn:test .`，由构建容器从源码生成两个 JAR。
 
 发行 SPI 使用 `SecureRandom` 生成图形码，仅提供标准 Java `CaptchaCodeGenerator` 扩展接口。E2E 启动未挂载插件的原始镜像验证随机模式，再把独立编译的测试 JAR 只读挂载到临时容器。测试 JAR 使用沙盒临时密钥，脚本退出时自动删除。
 
 E2E 使用 Docker、Node 24、Python 3 和 Playwright Chromium。macOS 优先使用已安装的 Chrome。Linux 可通过 `E2E_BROWSER_EXECUTABLE` 复用 Chrome，或由脚本将 Chromium 下载到临时目录。沙盒在退出时自动清理，截图保存在 `/tmp/keycloak-cn-e2e-shots/`。
 
 1. 阅读 [Keycloak Release](https://github.com/keycloak/keycloak/releases) 与 [升级指南](https://www.keycloak.org/docs/latest/upgrading/index.html)。
-2. 同步修改父 POM 的 `keycloak.version`、Dockerfile 中的 Keycloak 镜像标签，以及根项目和两个模块引用的父版本。
+2. 同步修改父 POM 的 `keycloak.version`、Dockerfile 中的 Keycloak 镜像标签，以及根 POM、两个模块的父版本和主题的 npm 版本。
+   对照新版本原生登录页面和 `authChecker.js`，复核主题对钱包轮询及邮箱验证的适配。
 3. 备份数据库和 Realm 配置。在隔离环境完整重跑 Maven、容器和浏览器 E2E，再验证数据库升级与回滚。
 4. 推送已审查的 `v*-cn.*` 标签。发布流水线先运行与 CI 相同的完整验收。双架构镜像和 Release 附件使用本次验收上传的同一对 JAR。
 

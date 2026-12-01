@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, createPublicKey, randomBytes, verify } from "node:crypto";
+import { createServer as createHttpsServer } from "node:https";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createAdminRequest } from "./admin-client.mjs";
 import { chromium } from "playwright";
 
@@ -85,7 +87,7 @@ async function begin(options = {}) {
   });
   await context.route("**/*", async route => {
     const url = route.request().url();
-    if (new URL(url).origin !== origin) {
+    if (new URL(url).origin !== origin && url !== options.brandImage) {
       externalRequests.add(url);
       await route.abort();
     } else {
@@ -107,11 +109,15 @@ async function begin(options = {}) {
   const client = options.client || "cn-e2e";
   const query = new URLSearchParams({
     client_id: client, redirect_uri: redirectUri, response_type: "code", scope: "openid",
-    state, nonce, code_challenge_method: "S256", ui_locales: "zh-CN",
+    state, nonce, code_challenge_method: "S256", ui_locales: options.locale || "zh-CN",
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
   });
+  if (options.action) query.set("kc_action", options.action);
   const response = await page.goto(oidc + "/auth?" + query);
   if (response.status() >= 400) throw new Error("Login page returned HTTP " + response.status() + " " + await page.locator("body").innerText());
+  await visible(page, "#kc-page-title");
+  assert.deepEqual(await page.evaluate(() => [window.kcContext.themeName, window.kcContext.themeVersion, window.kcContext.keycloakifyVersion]),
+    ["keycloak-cn", process.env.E2E_THEME_VERSION, process.env.E2E_KEYCLOAKIFY_VERSION]);
   return { context, page, verifier, state, nonce, client };
 }
 
@@ -120,12 +126,72 @@ async function visible(page, selector) {
 }
 
 async function text(page, selector, expected) {
-  const element = page.locator(selector);
+  const element = page.locator(selector).filter({ hasText: expected });
   await element.waitFor();
   assert.match(await element.innerText(), expected);
 }
 
+// axe leaves text over artwork for manual review. Sample the actual rendered backdrop
+// beneath each brand text range, with only the lettering temporarily transparent.
+async function brandContrast(page) {
+  const hero = page.locator(".hero");
+  const pixels = await hero.screenshot({
+    scale: "css", style: "#brand-system, #brand-name, #brand-subtitle { color: transparent !important }",
+  });
+  return hero.evaluate(async (element, data) => {
+    const image = new Image();
+    image.src = "data:image/png;base64," + data;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    const rgba = context.getImageData(0, 0, image.width, image.height).data;
+    const bounds = element.getBoundingClientRect();
+    const linear = value => (value /= 255) <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const luminance = (r, g, b) => 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    return ["brand-system", "brand-name", "brand-subtitle"].map(id => {
+      const label = document.getElementById(id);
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const style = getComputedStyle(label);
+      const foreground = luminance(...style.color.match(/[0-9.]+/g).slice(0, 3).map(Number));
+      let ratio = Infinity;
+      for (const rect of range.getClientRects()) {
+        for (let y = Math.max(0, Math.floor(rect.top - bounds.top)); y < Math.min(image.height, rect.bottom - bounds.top); y++) {
+          for (let x = Math.max(0, Math.floor(rect.left - bounds.left)); x < Math.min(image.width, rect.right - bounds.left); x++) {
+            const offset = 4 * (y * image.width + x);
+            const back = luminance(rgba[offset], rgba[offset + 1], rgba[offset + 2]);
+            ratio = Math.min(ratio, (Math.max(back, foreground) + 0.05) / (Math.min(back, foreground) + 0.05));
+          }
+        }
+      }
+      const large = parseFloat(style.fontSize) >= 24 || (parseFloat(style.fontSize) >= 18.67 && Number(style.fontWeight) >= 700);
+      return { id, ratio, threshold: large ? 3 : 4.5 };
+    });
+  }, pixels.toString("base64"));
+}
+
+const axePath = createRequire(import.meta.url).resolve("axe-core/axe.min.js");
 async function capture(page, filename) {
+  await page.addScriptTag({ path: axePath });
+  const result = await page.evaluate(async () => {
+    const { violations, passes, incomplete } = await window.axe.run(document, { runOnly: ["color-contrast"] });
+    return {
+      failures: violations.flatMap(rule => rule.nodes.map(node => [node.target, node.failureSummary])),
+      checked: passes.flatMap(rule => rule.nodes).length,
+      manual: incomplete.flatMap(rule => rule.nodes).length,
+    };
+  });
+  assert.deepEqual(result.failures, [], filename + " rendered text contrast: " + JSON.stringify(result.failures));
+  assert.ok(result.checked > 0, filename + " has no measurable text");
+  const brand = await brandContrast(page);
+  for (const { id, ratio, threshold } of brand) {
+    assert.ok(Number.isFinite(ratio) && ratio >= threshold, filename + " " + id + " contrast " + ratio + " < " + threshold);
+  }
+  pass(filename + ": axe contrast " + result.checked + " measured, " + result.manual
+    + " indeterminate; artwork background sampled " + brand.map(item => item.id + "=" + item.ratio.toFixed(2)).join(", "));
   await page.screenshot({ path: screenshotDir + "/" + filename + ".png", fullPage: true });
 }
 
@@ -142,7 +208,7 @@ async function switchOnce(page, label, expected, absent) {
   };
   page.on("request", count);
   try {
-    await page.locator("#cn-methods").getByRole("button", { name: label }).click();
+    await page.locator("#cn-methods").getByRole("tab", { name: label }).click();
     await visible(page, expected);
     assert.equal(await page.locator(absent).count(), 0);
     assert.equal(await page.locator("#kc-select-credential-form").count(), 0);
@@ -201,6 +267,24 @@ async function sendSms(page, phone, solve = true) {
   await page.locator("#phone").fill(phone);
   if (solve) await answerCaptcha(page);
   await page.getByRole("button", { name: "获取验证码", exact: true }).click();
+}
+
+// Exercise the server-side throttle even when the real UI has disabled the resend control.
+async function submitDuringCooldown(page, phone) {
+  assert.equal(await page.locator("#phone").inputValue(), phone);
+  const send = page.locator('button[value="send"]');
+  assert.equal(await send.isDisabled(), true);
+  assert.match(await send.innerText(), /^[1-9][0-9]* 秒后重发$/);
+  await answerCaptcha(page);
+  await Promise.all([
+    page.waitForNavigation(),
+    send.evaluate(button => {
+      const intent = document.createElement("input");
+      Object.assign(intent, { type: "hidden", name: "intent", value: "send" });
+      button.form.append(intent);
+      button.form.submit();
+    }),
+  ]);
 }
 
 async function submitCode(page, code) {
@@ -320,7 +404,7 @@ async function verifyContrast(page) {
       ["--foreground", "--background", 4.5], ["--muted-foreground", "--background", 4.5],
       ["--muted-foreground", "--muted", 4.5], ["--primary-foreground", "--primary", 4.5],
       ["--link", "--background", 4.5], ["--danger", "--danger-bg", 4.5],
-      ["--success", "--success-bg", 4.5], ["--input-border", "--background", 3],
+      ["--warning", "--warning-bg", 4.5], ["--success", "--success-bg", 4.5], ["--input-border", "--background", 3],
       ["--ring", "--background", 3],
     ];
     return properties.map(([fore, back, threshold]) => [fore, style.getPropertyValue(fore).trim(),
@@ -366,6 +450,7 @@ async function verifyProductionCaptcha() {
       flow.page.waitForNavigation({ waitUntil: "domcontentloaded" }),
       flow.page.getByRole("button", { name: "继续" }).click(),
     ]);
+    await visible(flow.page, "#kc-page-title");
     if (await flow.page.locator("#cn-captcha-image").count()) {
       await text(flow.page, '[role="alert"]', /图形验证码错误/);
       rejected++;
@@ -378,6 +463,83 @@ async function verifyProductionCaptcha() {
   // Allow one chance collision between independent random strings. A deterministic provider would accept all four.
   assert.ok(rejected >= 3, "Unmodified production image used the sandbox answer generator");
   pass("unmounted production image with test key injected rejected " + rejected + "/4 fixture-derived CAPTCHA answers");
+}
+
+async function verifyBrokerDisplay(page, pageId) {
+  await page.waitForFunction(id => window.kcContext?.pageId === id, pageId);
+  assert.equal((await page.content()).includes("e2e-stored-broker-token."), false);
+  const keys = await page.evaluate(() => ({
+    raw: "identityProviderBrokerCtx" in window.kcContext,
+    fields: Object.keys(window.kcContext.brokerContext),
+  }));
+  assert.deepEqual(keys, { raw: false, fields: ["username"] });
+}
+
+async function verifyBrandSources() {
+  const headers = (await adminGet()).browserSecurityHeaders;
+  const svg = await (await fetch(origin + "/mock/brand.svg")).text();
+  const requests = [];
+  const server = createHttpsServer({
+    key: readFileSync(process.env.TMPDIR + "/brand.key"), cert: readFileSync(process.env.TMPDIR + "/brand.crt"),
+  }, (req, res) => {
+    requests.push([req.url, req.headers.referer]);
+    res.writeHead(200, { "Content-Type": "image/svg+xml" }).end(svg);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const imageOrigin = "https://127.0.0.1:" + server.address().port;
+  const brandImage = imageOrigin + "/brand.svg";
+  try {
+    await realmSettings({ cn_branding_logo_url: brandImage });
+    for (const allowed of [false, true]) {
+      await adminWrite("PUT", "", { browserSecurityHeaders: { ...headers,
+        contentSecurityPolicy: headers.contentSecurityPolicy + "; img-src 'self' data:" + (allowed ? " " + imageOrigin : ""),
+      } }, 204);
+      const flow = await begin({ brandImage, browser: { ignoreHTTPSErrors: true } });
+      const image = flow.page.locator("#brand-mark img");
+      await image.waitFor({ state: "attached" });
+      assert.equal(await image.evaluate(async img => {
+        try { await img.decode(); return img.naturalWidth > 0; } catch { return false; }
+      }), allowed);
+      assert.equal(await image.isVisible(), allowed);
+      await flow.context.close();
+    }
+    assert.deepEqual(requests, [["/brand.svg", undefined]]);
+    const bad = "javascript:void(0)";
+    await realmSettings({ cn_branding_logo_url: bad });
+    assert.equal((await json(origin + "/realms/cn-example/cn-branding/config")).logoUrl, undefined);
+    const unsafe = await begin();
+    await unsafe.page.route("**/cn-branding/config", route => route.fulfill({ json: { name: "URL test", logoUrl: bad } }));
+    await unsafe.page.reload();
+    await text(unsafe.page, "#brand-name", /URL test/);
+    assert.equal(await unsafe.page.locator("#brand-mark img").count(), 0);
+    await unsafe.context.close();
+    pass("real cross-origin HTTPS logo loads only when Realm CSP permits, without Referer; server and browser reject javascript URLs");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await adminWrite("PUT", "", { browserSecurityHeaders: headers }, 204);
+  }
+}
+
+async function verifyRegistrationScript() {
+  const realm = await adminGet();
+  const alias = "cn-e2e-recaptcha";
+  await adminWrite("POST", "/authentication/flows/" + realm.registrationFlow + "/copy", { newName: alias }, 201);
+  const executions = "/authentication/flows/" + alias + "/executions";
+  const step = (await adminGet(executions)).find(item => item.providerId === "registration-recaptcha-action");
+  await adminWrite("POST", "/authentication/executions/" + step.id + "/config", {
+    alias, config: { "site.key": "sandbox-site", "secret.key": "sandbox-secret" },
+  }, 201);
+  await adminWrite("PUT", executions, { ...step, requirement: "REQUIRED" }, 204);
+  await adminWrite("PUT", "", { registrationAllowed: true, registrationFlow: alias }, 204);
+  const flow = await begin();
+  await flow.page.route(/^https:\/\/www\.google\.com\/recaptcha\/api\.js(?:\?|$)/, route =>
+    route.fulfill({ contentType: "application/javascript", body: "document.documentElement.dataset.recaptchaFixture = 'loaded'" }));
+  await flow.page.locator('a[href*="registration"]').click();
+  await flow.page.waitForFunction(() => document.documentElement.dataset.recaptchaFixture === "loaded");
+  assert.equal(await flow.page.locator(".g-recaptcha").getAttribute("data-sitekey"), "sandbox-site");
+  await flow.context.close();
+  await adminWrite("PUT", "", { registrationAllowed: realm.registrationAllowed, registrationFlow: realm.registrationFlow }, 204);
+  pass("official registration reCAPTCHA execution supplies its cross-origin script and site key; local script fixture executed");
 }
 
 async function verifySandbox() {
@@ -411,16 +573,21 @@ async function verifySandbox() {
   const desktop = await begin();
   const page = desktop.page;
   await visible(page, "#kc-form-login");
+  const publicContext = await page.evaluate(() => JSON.stringify(window.kcContext));
+  for (const secret of ["aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
+    assert.ok(!publicContext.includes(protectedConfig.config[secret]), "Private SMS setting in browser context: " + secret);
+  }
   const hero = await page.locator(".hero").boundingBox();
   const work = await page.locator(".work").boundingBox();
   assert.ok(hero.x < work.x && hero.y === work.y);
   assert.match(await page.locator("#brand-background").getAttribute("src"), /illustration\.svg$/);
   assert.equal(await page.locator(".social").count(), 0);
-  assert.equal(await page.locator("#brand-background").evaluate(img => img.complete && img.naturalWidth > 0), true);
+  assert.equal(await page.locator("#brand-background").evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }), true);
   assert.equal(await page.locator("#username").getAttribute("autocomplete"), "username");
   assert.equal(await page.locator("#webauth").count(), 0);
   await verifyContrast(page);
   await capture(page, "01-default-desktop");
+  assert.equal(externalRequests.size, 0, "empty branding must not request external resources");
   await accountLogin(page, "demo", "this-password-is-incorrect");
   await text(page, '[role="alert"]', /账号或密码错误/);
   await capture(page, "02-incorrect-password");
@@ -428,6 +595,49 @@ async function verifySandbox() {
   const demo = await exchange(desktop);
   await desktop.context.close();
   pass("default desktop, no fake IdPs, Chinese password error, password login, RS256 + PKCE");
+
+  const english = await begin({ locale: "en", browser: { locale: "en" } });
+  await text(english.page, "#kc-page-title", /^Sign in$/);
+  await english.page.locator("#password").fill("visibility-test");
+  await english.page.locator('button[aria-controls="password"]').click();
+  assert.equal(await english.page.locator("#password").getAttribute("type"), "text");
+  await english.page.locator('button[aria-controls="password"]').click();
+  assert.equal(await english.page.locator("#password").getAttribute("type"), "password");
+  await english.context.close();
+  pass("English login, password visibility toggle in both directions");
+
+  const [checkUser] = await adminGet("/users?username=second&exact=true");
+  const terms = (await adminGet("/authentication/required-actions")).find(action => action.providerId === "TERMS_AND_CONDITIONS");
+  assert.ok(terms);
+  await adminWrite("PUT", "/authentication/required-actions/" + terms.alias, { ...terms, enabled: true }, 204);
+  await adminWrite("PUT", "/users/" + checkUser.id, { requiredActions: [terms.alias] }, 204);
+  const agreement = await begin();
+  await accountLogin(agreement.page, "second");
+  await visible(agreement.page, ".work #kc-accept");
+  await visible(agreement.page, "#kc-decline");
+  await agreement.page.locator("#kc-accept").click();
+  assert.equal((await exchange(agreement)).claims.sub, checkUser.id);
+  await agreement.context.close();
+  await adminWrite("PUT", "/users/" + checkUser.id, { emailVerified: false, requiredActions: ["VERIFY_EMAIL"] }, 204);
+  const emailCheck = await begin();
+  await accountLogin(emailCheck.page, "second");
+  await text(emailCheck.page, ".panel > .instruction", /second@example.test/);
+  await visible(emailCheck.page, "#kc-info a");
+  await waitFor(stats, s => s.verificationEmail >= 1, "verification email delivered to the fixture mailbox");
+  await emailCheck.context.close();
+  const emailAction = await begin({ action: "VERIFY_EMAIL" });
+  await accountLogin(emailAction.page, "pool-0");
+  await visible(emailAction.page, "#kc-verify-email-form");
+  await text(emailAction.page, ".panel > .instruction", /pool-0@example.test/);
+  const beforeSend = (await stats()).verificationEmail;
+  await emailAction.page.locator("#kc-verify-email-form button[type=submit]").first().click();
+  await waitFor(stats, s => s.verificationEmail > beforeSend, "application-initiated verification email");
+  await visible(emailAction.page, "#kc-resend");
+  await emailAction.page.locator("#kc-cancel").click();
+  await emailAction.page.waitForURL(url => url.pathname === "/app");
+  await emailAction.context.close();
+  await adminWrite("PUT", "/users/" + checkUser.id, { emailVerified: true, requiredActions: [] }, 204);
+  pass("upstream terms accepted; email verification delivered in ordinary and application-initiated flows, resend and cancel available");
 
   const badPkce = await begin();
   await accountLogin(badPkce.page, "demo");
@@ -446,13 +656,19 @@ async function verifySandbox() {
   await adminWrite("PUT", "", { webAuthnPolicyPasswordlessRpEntityName: "Sandbox", webAuthnPolicyPasswordlessPasskeysEnabled: false }, 204);
   pass("passkey policy off/on: normal autocomplete vs live conditional WebAuthn request and assertion form");
 
-  await realmSettings({ cn_sms_max_sends_per_ip: "2", cn_sms_ip_window_seconds: "30" });
+  await realmSettings({ cn_sms_max_sends_per_ip: "2", cn_sms_ip_window_seconds: "30", cn_sms_send_cooldown_seconds: "3" });
   const quota = await begin();
   await smsPage(quota);
   for (const number of ["13900001021", "13900001022"]) {
     await sendSms(quota.page, number);
     await text(quota.page, '[role="status"]', /如果该手机号符合登录条件/);
     await sms(number);
+    if (number === "13900001021") {
+      const initial = await quota.page.evaluate(() => window.kcContext.cnCooldownSeconds);
+      assert.ok(initial > 0 && initial <= 3);
+      await quota.page.getByRole("button", { name: "获取验证码", exact: true }).waitFor({ timeout: 5000 });
+      pass("configured 3s countdown expires and re-enables resend");
+    }
   }
   await sendSms(quota.page, "13900001023");
   await text(quota.page, '[role="alert"]', /发送过于频繁/);
@@ -461,11 +677,14 @@ async function verifySandbox() {
   await realmSettings({ cn_sms_max_sends_per_ip: "50", cn_sms_ip_window_seconds: "600" });
   pass("anonymous source quota shared across three different eligible numbers");
 
+  const cooldown = 120;
+  await realmSettings({ cn_sms_send_cooldown_seconds: String(cooldown) });
   const smsFlow = await begin();
   const smsTab = smsFlow.page;
   await smsPage(smsFlow);
   await switchOnce(smsTab, "密码登录", "#kc-form-login", "#cn-phone-login");
   await smsPage(smsFlow);
+  assert.equal(await smsTab.locator('#cn-phone-login :is(input,button)[type="submit"]').count(), 1);
   await capture(smsTab, "03-sms-login");
   const previousChallenge = await smsTab.locator('input[name="challengeId"]').inputValue();
   const previousAnswer = captchaAnswer(previousChallenge);
@@ -481,16 +700,30 @@ async function verifySandbox() {
   assert.notEqual(await smsTab.locator("#cn-captcha-image").getAttribute("src"), oldImage);
   await sendSms(smsTab, "13900001001");
   await text(smsTab, '[role="status"]', /验证码已发送/);
+  const sendControl = smsTab.locator('button[value="send"]');
+  const initialSeconds = await smsTab.evaluate(() => window.kcContext.cnCooldownSeconds);
+  assert.ok(initialSeconds >= cooldown - 5 && initialSeconds <= cooldown);
+  await text(smsTab, 'button[value="send"]', /1[01][0-9] 秒后重发|120 秒后重发/);
   const delivered = await sms("13900001001");
   assert.equal(delivered.provider, "aliyun");
-  await sendSms(smsTab, "13900001001");
+  await submitDuringCooldown(smsTab, "13900001001");
   await text(smsTab, '[role="alert"]', /发送过于频繁/);
   assert.equal((await stats()).aliyun, 3);
   await submitCode(smsTab, delivered.code === "000000" ? "000001" : "000000");
   await text(smsTab, '[role="alert"]', /短信验证码错误/);
-  await submitCode(smsTab, delivered.code);
+  assert.equal(await sendControl.isDisabled(), true, "wrong SMS code preserves the configured cooldown");
+  await smsTab.getByRole("button", { name: "换一张" }).click();
+  assert.equal(await sendControl.isDisabled(), true, "refreshing the CAPTCHA preserves the cooldown");
+  await smsTab.reload();
+  await visible(smsTab, "#otp");
+  const remaining = await smsTab.evaluate(() => window.kcContext.cnCooldownSeconds);
+  assert.ok(remaining > 60 && remaining <= initialSeconds);
+  assert.equal(await sendControl.isDisabled(), true);
+  await smsTab.locator("#otp").fill(delivered.code);
+  await smsTab.locator("#otp").press("Enter");
   assert.equal((await exchange(smsFlow)).claims.sub, demo.claims.sub);
   await smsFlow.context.close();
+  pass("configured 120s resend countdown survives incorrect OTP, CAPTCHA refresh and page reload; Enter submits SMS login");
   pass("one navigation per login tab, refreshed PNG, wrong CAPTCHA and replay denied, ACS3 verified, cooldown and SMS PKCE login");
 
   const locked = await begin();
@@ -507,7 +740,7 @@ async function verifySandbox() {
   for (const phone of ["13900001006", "13900001007", "13900001011", "13900001012"]) {
     await sendSms(locked.page, phone);
     await text(locked.page, '[role="status"]', /^如果该手机号符合登录条件，验证码已发送，请查收。$/);
-    await sendSms(locked.page, phone);
+    await submitDuringCooldown(locked.page, phone);
     await text(locked.page, '[role="alert"]', /发送过于频繁/);
     await submitCode(locked.page, "000000");
     await text(locked.page, '[role="alert"]', /短信验证码错误/);
@@ -533,16 +766,17 @@ async function verifySandbox() {
 
   const standalone = await begin({ client: "cn-e2e-captcha" });
   await visible(standalone.page, "#cn-captcha-image");
+  assert.equal(await standalone.page.locator('form:has(#captcha) :is(input,button)[type="submit"]').count(), 1);
   await standalone.page.locator("#captcha").fill("ZZZZZ");
   await standalone.page.getByRole("button", { name: "继续" }).click();
   await text(standalone.page, '[role="alert"]', /图形验证码错误/);
   await answerCaptcha(standalone.page);
-  await standalone.page.getByRole("button", { name: "继续" }).click();
+  await standalone.page.locator("#captcha").press("Enter");
   await visible(standalone.page, "#kc-form-login");
   await accountLogin(standalone.page, "demo");
   assert.equal((await exchange(standalone)).claims.sub, demo.claims.sub);
   await standalone.context.close();
-  pass("standalone CAPTCHA execution rejects bad answers and gates password login");
+  pass("standalone CAPTCHA rejects bad answers; Enter submits verification and advances to password login");
 
   await realmSettings({ cn_sms_provider: "webhook", cn_sms_endpoint: "http://mock:9000/mock/webhook", cn_sms_allow_registration: "true" });
   const register = await begin();
@@ -553,7 +787,7 @@ async function verifySandbox() {
   await submitCode(register.page, registrationCode.code);
   await text(register.page, '[role="alert"]', /请勾选确认/);
   assert.equal((await phoneUsers("13900001008")).length, 0);
-  await register.page.locator('[name="confirmRegistration"]').check();
+  await register.page.getByRole("checkbox", { name: /确认创建新账号/ }).check();
   await submitCode(register.page, registrationCode.code);
   await completeProfile(register.page, "sms-registered");
   const created = await exchange(register);
@@ -567,7 +801,17 @@ async function verifySandbox() {
   const firstLogin = await begin();
   await accountLogin(firstLogin.page, "first-login");
   await visible(firstLogin.page, "#password-new");
+  assert.equal(await firstLogin.page.getByRole("checkbox").isChecked(), false);
+  await visible(firstLogin.page, ".notice-warning svg.lucide-triangle-alert");
   await capture(firstLogin.page, "04-forced-password-update");
+  await firstLogin.page.emulateMedia({ colorScheme: "dark" });
+  await firstLogin.page.waitForFunction(() => document.documentElement.classList.contains("dark"));
+  const darkWarning = await firstLogin.page.evaluate(async () => {
+    const result = await window.axe.run(".notice-warning", { runOnly: ["color-contrast"] });
+    return { violations: result.violations.length, measured: result.passes.some(rule => rule.nodes.length > 0) };
+  });
+  assert.deepEqual(darkWarning, { violations: 0, measured: true });
+  pass("amber warning with triangle icon meets AA on the rendered password update page in light and dark modes");
   const newPassword = password + "-updated";
   await firstLogin.page.locator("#password-new").fill(newPassword);
   await firstLogin.page.locator("#password-confirm").fill(newPassword);
@@ -578,7 +822,8 @@ async function verifySandbox() {
   await adminWrite("PUT", "/users/" + updated.claims.sub, { requiredActions: ["UPDATE_PASSWORD"] }, 204);
   const forceAgain = await begin();
   await accountLogin(forceAgain.page, "first-login", newPassword);
-  const logout = forceAgain.page.locator('[name="logout-sessions"]');
+  const logout = forceAgain.page.getByRole("checkbox");
+  assert.equal(await logout.isChecked(), false);
   await logout.check();
   await forceAgain.page.locator("#password-new").fill(newPassword + "-2");
   await forceAgain.page.locator("#password-confirm").fill(newPassword + "-2");
@@ -593,6 +838,27 @@ async function verifySandbox() {
   await forceAgain.context.close();
   pass("forced password change revokes the other session's refresh token and preserves the current session");
   pass("first-login required password update completes");
+
+  const aia = await begin({ action: "UPDATE_PASSWORD" });
+  await accountLogin(aia.page, "first-login", newPassword + "-2");
+  await visible(aia.page, "#kc-passwd-update-form");
+  assert.equal(await aia.page.getByRole("checkbox").isChecked(), false);
+  await aia.page.locator("#password-new").fill(newPassword + "-3");
+  await aia.page.locator("#password-confirm").fill(newPassword + "-3");
+  await aia.page.locator("#kc-passwd-update-form button[name=login]").click();
+  await exchange(aia);
+  await token(oidc, { client_id: "cn-e2e", grant_type: "refresh_token", refresh_token: retained.refresh_token });
+  await aia.context.close();
+  pass("application-initiated password update preserves the other session when logout is unchecked");
+
+  const fallback = await begin({ action: "CONFIGURE_TOTP" });
+  await accountLogin(fallback.page, "demo");
+  await visible(fallback.page, "#kc-totp-settings");
+  await visible(fallback.page, "#totp");
+  assert.equal(await fallback.page.locator(".work #kc-totp-settings").count(), 1);
+  assert.equal(await fallback.page.locator("html").getAttribute("lang"), "zh-CN");
+  await fallback.context.close();
+  pass("unmodified Keycloakify OTP setup renders its upstream fields in the shared Chinese theme");
 
   const reset = await begin();
   await reset.page.getByRole("link", { name: /忘记密码/ }).click();
@@ -618,6 +884,7 @@ async function verifySandbox() {
   });
   const brand = await json(origin + "/realms/cn-example/cn-branding/config");
   assert.equal(brand.logoUrl, undefined);
+  await verifyBrandSources();
   await realmSettings({ cn_branding_logo_url: "/mock/brand.svg?v=logo" });
   const branding = await begin();
   await branding.page.waitForFunction(() => document.querySelector("#brand-name")?.textContent === "示例产品");
@@ -627,7 +894,13 @@ async function verifySandbox() {
   assert.equal(await branding.page.locator("#brand-subtitle span").count(), 0);
   assert.equal(await branding.page.locator("#brand-system").innerText(), "示例身份中心");
   await realmSettings({ cn_branding_subtitle: "一个账号，访问你的应用与服务" });
+  const configRequest = branding.page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/cn-branding/config"));
+  const artRequest = branding.page.waitForRequest(request => new URL(request.url()).pathname === "/mock/brand.svg");
   await branding.page.reload();
+  const config = await configRequest;
+  assert.equal(new URL(config.url()).search, "");
+  assert.equal(await config.headerValue("cookie"), null);
+  assert.equal(await (await artRequest).headerValue("referer"), null);
   await text(branding.page, "#brand-subtitle", /一个账号，访问你的应用与服务/);
   await branding.page.locator(".has-background").waitFor();
   await capture(branding.page, "06-dynamic-brand");
@@ -635,6 +908,7 @@ async function verifySandbox() {
     .filter(name => name.startsWith("cn_branding_")).map(name => [name, ""])));
   await branding.context.close();
   pass("white-label text and artwork switch, markup escaped, scheme-relative URL rejected");
+  await verifyRegistrationScript();
 
   const second = await begin();
   await accountLogin(second.page, "second");
@@ -781,10 +1055,11 @@ async function verifySandbox() {
   await brokerLogin("feishu", "feishu-open-e2e");
   pass("Feishu native Keycloak oauth2 with data.open_id linked and RS256 ID token issued");
   const feishu = await adminGet("/identity-provider/instances/feishu");
-  await adminWrite("PUT", "/identity-provider/instances/feishu", { ...feishu, firstBrokerLoginFlowAlias: "cn-e2e-link" }, 204);
+  await adminWrite("PUT", "/identity-provider/instances/feishu", { ...feishu, storeToken: true, firstBrokerLoginFlowAlias: "cn-e2e-link" }, 204);
   await variant("feishu", "existing-email");
   const link = await begin();
   await link.page.locator("#social-feishu").click();
+  await verifyBrokerDisplay(link.page, "login-idp-link-confirm.ftl");
   await link.page.locator("#linkAccount").click();
   await link.page.getByRole("link", { name: /忘记密码/ }).click();
   const resetForm = link.page.locator("#kc-reset-password-form");
@@ -796,6 +1071,17 @@ async function verifySandbox() {
   assert.equal(await resetForm.count(), 0);
   await link.context.close();
   pass("first broker link to an existing account submits prefilled username and sends reset email to its fixture mailbox");
+
+  const linkExecutions = "/authentication/flows/cn-e2e-link-existing/executions";
+  const emailStep = (await adminGet(linkExecutions)).find(step => step.providerId === "idp-email-verification");
+  await adminWrite("PUT", linkExecutions, { ...emailStep, requirement: "REQUIRED" }, 204);
+  await variant("feishu", "existing-email");
+  const linkEmail = await begin();
+  await linkEmail.page.locator("#social-feishu").click();
+  await linkEmail.page.locator("#linkAccount").click();
+  await verifyBrokerDisplay(linkEmail.page, "login-idp-link-email.ftl");
+  await linkEmail.context.close();
+  pass("Store Tokens enabled: both actual broker link documents omit the fixture token and raw context; only username is available");
 
   const pending = await ownProof(demo.access_token, "13900001034");
   const unused = await (await own("captcha", demo.access_token, { phone: "13900001035" }, 200)).json();
@@ -814,7 +1100,7 @@ async function verifySandbox() {
   pass("disabled realm rejects all three own-phone endpoints and branding, no delivery or user update");
 
   assert.equal(externalRequests.size, 0, Array.from(externalRequests).join(", "));
-  pass("browser requested zero external resources");
+  pass("zero unexpected external browser requests; configured HTTPS brand served on loopback and reCAPTCHA script fulfilled in the sandbox");
 
   const masterRealm = await (await status(await adminRequest(origin + "/admin/realms/master"), 200, "master realm")).json();
   assert.equal(masterRealm.accessTokenLifespan, 60);

@@ -1,6 +1,7 @@
 package io.github.gengdapeng.keycloakcn;
 
 import jakarta.ws.rs.core.MultivaluedMap;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.keycloak.authentication.AuthenticationFlowContext;
@@ -84,12 +85,14 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         }
         var otp = new PhoneOtp(cache);
         String realmId = context.getRealm().getId();
+        int cooldown = settings.integer("sendCooldownSeconds", 60, 1, 600);
         if (!otp.reserveSource(realmId, context.getConnection().getRemoteAddr(),
                 settings.integer("maxSendsPerIp", 10, 1, 100), settings.integer("ipWindowSeconds", 600, 1, 3600))
-                || !otp.reserveSend(realmId, phone, settings.integer("sendCooldownSeconds", 60, 1, 600))) {
+                || !otp.reserveSend(realmId, phone, cooldown)) {
             return "cnSendCooldown";
         }
 
+        long cooldownUntil = Instant.now().getEpochSecond() + cooldown;
         var users = accounts.lookup(phone);
         String reason = PhoneAccounts.deliveryDenial(users, settings.flag("allowRegistration", false));
         if (reason == null && !users.isEmpty() && !eligible(context, users.getFirst())) reason = "account_unavailable";
@@ -108,6 +111,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         var previous = load(context);
         if (previous != null) otp.invalidate(previous.state());
         stateNotes(context, state, owner);
+        context.getAuthenticationSession().setAuthNote(NOTE + ".cooldownUntil", Long.toString(cooldownUntil));
         return null;
     }
 
@@ -167,7 +171,12 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
     private void show(AuthenticationFlowContext context, CnSettings settings, String phone,
                       String error, boolean sent, boolean confirmed) {
         var captcha = newCaptcha(context, captchaTtl(settings));
+        String until = context.getAuthenticationSession().getAuthNote(NOTE + ".cooldownUntil");
+        var issued = load(context);
+        long remaining = until != null && issued != null && issued.state().phone().equals(phone)
+                ? Math.max(0, Long.parseLong(until) - Instant.now().getEpochSecond()) : 0;
         var form = context.form()
+                .setAttribute("cnCooldownSeconds", remaining)
                 .setAttribute("cnChallengeId", captcha.challengeId())
                 .setAttribute("cnCaptchaImage", captcha.image())
                 .setAttribute("cnPhone", phone == null ? "" : phone)

@@ -1,14 +1,20 @@
 ARG PROVIDER_SOURCE=compiled
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS node
 FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS compiled
 WORKDIR /workspace
+COPY --from=node /usr/local/ /usr/local/
 COPY pom.xml LICENSE ./
 COPY spi/pom.xml spi/
 COPY theme/pom.xml theme/
-RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp dependency:go-offline
 COPY spi/src spi/src
-COPY theme/src theme/src
-RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp package -DskipTests \
-    && cp spi/target/keycloak-cn-spi.jar theme/target/keycloak-cn-theme.jar /
+RUN --mount=type=cache,target=/root/.m2 mvn -pl spi -am -B -ntp package -DskipTests \
+    && cp spi/target/keycloak-cn-spi.jar /
+WORKDIR /workspace/theme
+COPY theme/package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY theme/ ./
+RUN --mount=type=cache,target=/root/.m2 KEYCLOAKIFY_USE_DEFAULT_MAVEN_REPO=true npm run build-keycloak-theme \
+    && cp dist_keycloak/keycloak-cn-theme.jar /
 
 FROM ${PROVIDER_SOURCE} AS providers
 

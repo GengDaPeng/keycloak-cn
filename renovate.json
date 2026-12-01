@@ -9,6 +9,16 @@
       "automerge": false
     },
     {
+      "matchManagers": ["npm"],
+      "matchFileNames": ["theme/package.json"],
+      "matchPackageNames": ["react", "react-dom", "@types/react", "@types/react-dom"],
+      "groupName": "Theme React"
+    },
+    {
+      "matchPackageNames": ["tailwindcss", "@tailwindcss/vite"],
+      "groupName": "Theme Tailwind CSS"
+    },
+    {
       "matchPackageNames": ["maven"],
       "groupName": "Maven build image"
     }

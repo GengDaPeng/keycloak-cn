@@ -1,0 +1,100 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+    --font-sans: "PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",system-ui,-apple-system,sans-serif;
+    --color-background: var(--background);
+    --color-foreground: var(--foreground);
+    --color-card: var(--background);
+    --color-card-foreground: var(--foreground);
+    --color-primary: var(--primary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-muted: var(--muted);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-secondary: var(--muted);
+    --color-secondary-foreground: var(--foreground);
+    --color-accent: var(--muted);
+    --color-accent-foreground: var(--foreground);
+    --color-border: var(--border);
+    --color-input: var(--input-border);
+    --color-ring: var(--ring);
+    --color-destructive: var(--danger);
+}
+
+:root {
+    color-scheme: light;
+    --background: #ffffff; --foreground: #1c1917;
+    --muted: #f5f5f4; --muted-foreground: #57534e; --border: #dfdddb;
+    --input-border: #908a85; --primary: #211e1b; --primary-foreground: #ffffff;
+    --ring: #795c47; --link: #41352c; --danger: #991b1b; --danger-bg: #fef2f2;
+    --warning: #78350f; --warning-bg: #fffbeb;
+    --success: #14532d; --success-bg: #f0fdf4;
+}
+.dark {
+    color-scheme: dark;
+    --background: #191817; --foreground: #faf9f7;
+    --muted: #302d2a; --muted-foreground: #c4bfb9; --border: #4a4540;
+    --input-border: #827c76; --primary: #f5f3f0; --primary-foreground: #211e1b;
+    --ring: #e5bda0; --link: #e9d6c8; --danger: #fecaca; --danger-bg: #431a20;
+    --warning: #fde68a; --warning-bg: #382b17;
+    --success: #bbf7d0; --success-bg: #123524;
+}
+@layer base {
+    * { @apply border-border; }
+    body { @apply m-0 bg-background font-sans text-foreground antialiased; }
+    button, select { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+    a:not([data-slot]) { color: var(--link); }
+    [hidden] { display: none !important; }
+}
+.shell { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); min-height: 100svh; }
+.hero { position: sticky; top: 0; height: 100svh; display: flex; flex-direction: column; justify-content: space-between; isolation: isolate; overflow: hidden; color: white; background: #332c27; padding: clamp(2rem,3.5vw,4rem); overflow-wrap: anywhere; }
+.hero-art,.hero-shade { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; }
+.hero-shade { z-index: -1; background: linear-gradient(180deg,#18120ed9,transparent 25%,transparent 56%,#16110df2); }
+.hero-copy h2 { font-size: clamp(2rem,3vw,3.6rem); line-height: 1.2; font-weight: 600; letter-spacing:-.045em; }
+.hero-copy p { margin-top: .75rem; font-size: .9375rem; line-height: 1.6; color: #f4efea; }
+.work { display: grid; place-items: center; padding: 5rem 2rem; min-width: 0; }
+.locale { position: absolute; inset-block-start: 2rem; inset-inline-end: 2.5rem; }
+.locale select { max-width: 10rem; }
+.panel { overflow-wrap: anywhere; }
+.stack,.field { display: grid; min-width: 0; gap: 1.25rem; }
+.field { gap: .5rem; }
+.notice-warning { background: var(--warning-bg); color: var(--warning); }
+.notice-error { background: var(--danger-bg); color: var(--danger); }
+.notice-success { background: var(--success-bg); color: var(--success); }
+.notice [data-slot=alert-description] { color: inherit; }
+[data-slot=tabs-trigger][data-state=inactive] { color: var(--muted-foreground); }
+#kc-info a,.instruction a,.kcFormClass a { text-decoration: underline; text-underline-offset: .2em; }
+@layer components {
+    .kcFormClass, #kc-form-wrapper > form { @apply grid gap-5; }
+    .kcFormGroupClass, .kcInputWrapperClass, .kcFormButtonsClass { @apply grid gap-2; }
+    .kcFormClass label,.kcLabelClass { @apply text-sm font-medium; }
+    .kcInputClass:not([type=checkbox]):not([type=radio]):not([type=hidden]), .kcFormClass select, .kcFormClass textarea {
+        @apply min-h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs;
+    }
+    .kcButtonClass, .kcRecoveryCodesActions button { @apply min-h-9 cursor-pointer rounded-md border bg-background px-4 py-2 text-sm font-medium shadow-xs hover:bg-muted; }
+    .kcFormSocialAccountListClass, .kcRecoveryCodesActions, .form-actions { @apply grid gap-2; }
+    .kcFormSocialAccountListGridClass, .form-actions { @apply grid-cols-2; }
+    .kcFormSocialAccountListButtonClass { @apply flex min-h-9 w-full items-center justify-center rounded-md border bg-background px-3 text-sm font-medium shadow-xs hover:bg-muted; }
+    .kcRecoveryCodesList { @apply grid grid-cols-2 gap-x-3 gap-y-1 rounded-md border bg-muted p-3 font-mono text-sm; }
+    .kcRecoveryCodesWarning { @apply rounded-md border p-3 text-sm; }
+    .kcButtonPrimaryClass { @apply border-primary bg-primary text-primary-foreground hover:bg-primary/90; }
+    .kcInputErrorMessageClass, .kcFeedbackErrorIcon { @apply text-sm text-destructive; }
+    .kcInputGroup { @apply flex items-center gap-1; }
+    .kcFormPasswordVisibilityButtonClass { @apply rounded border p-2; }
+    .kcFormPasswordVisibilityIconShow::before { content: "◉"; }
+    .kcFormPasswordVisibilityIconHide::before { content: "◌"; }
+    .kcInputHelperTextAfterClass, .instruction { @apply text-sm text-muted-foreground; }
+    .kcLoginOTPListClass { @apply flex items-center gap-2 rounded-md border p-3; }
+    #kc-totp-settings, #kc-recovery-codes-list { @apply list-decimal space-y-3 ps-5; }
+}
+@media (max-width: 900px) {
+    .shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto 1fr; }
+    .hero { position: relative; height: auto; min-height: 11.5rem; gap: 1.8rem; padding: 1.4rem 1.6rem; }
+    .hero-art { object-position: 50% 51%; }
+    .hero-shade { background: linear-gradient(100deg, #15110ed4, #15110ea6); }
+    .hero-copy h2 { font-size: 1.65rem; }
+    .hero-copy p { margin-top: .3rem; font-size: .8125rem; }
+    .work { align-items: start; padding: 3.75rem 1.35rem 2.5rem; }
+    .locale { inset-block-start: .9rem; inset-inline-end: 1.25rem; }
+}

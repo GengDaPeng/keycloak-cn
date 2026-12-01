@@ -9,3 +9,7 @@ node_modules/
 tests/e2e/output/
 .idea/
 *.iml
+dist/
+dist_keycloak/
+verified/
+theme/public/keycloakify-dev-resources/

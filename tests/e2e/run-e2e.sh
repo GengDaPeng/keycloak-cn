@@ -57,22 +57,30 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for dep in docker node npm python3 curl; do command -v "$dep" >/dev/null; done
+for dep in docker node npm python3 curl openssl; do command -v "$dep" >/dev/null; done
 docker image inspect "$image" >/dev/null
 for dep_image in postgres:17-alpine python:3.12-slim nicolaka/netshoot:v0.15; do
   docker image inspect "$dep_image" >/dev/null 2>&1 || docker pull "$dep_image"
 done
 mkdir -p "$runner" "$work/providers" "$work/tmp"
 export TMPDIR="$work/tmp"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
+  -keyout "$TMPDIR/brand.key" -out "$TMPDIR/brand.crt" 2>/dev/null
 cp "$here"/{package.json,package-lock.json,browser.mjs,admin-client.mjs} "$runner/"
 ln -s "$here/../../examples" "$work/examples"
+export E2E_THEME_VERSION E2E_KEYCLOAKIFY_VERSION
+E2E_THEME_VERSION=$(node -p 'require(process.argv[1]).version' "$here/../../theme/package.json")
+E2E_KEYCLOAKIFY_VERSION=$(node -p 'require(process.argv[1]).packages["node_modules/keycloakify"].version' "$here/../../theme/package-lock.json")
 node --test "$here/admin-client.test.mjs"
 
 for module in spi theme; do
   jar="keycloak-cn-$module.jar"
   docker run --rm --network none --entrypoint /bin/cat "$image" "/opt/keycloak/providers/$jar" > "$work/providers/$jar"
+  if [[ -n "${E2E_VERIFIED_DIR:-}" ]]; then cmp "$work/providers/$jar" "$E2E_VERIFIED_DIR/$jar"; fi
 done
-python3 "$here/verify-providers.py" "$work/providers" "$here/../../LICENSE"
+docker run --rm --network none --entrypoint sh "$image" -ec \
+  'cat /opt/keycloak/lib/lib/main/org.keycloak.keycloak-themes-[0-9]*.jar' > "$work/keycloak-themes.jar"
+python3 "$here/verify-providers.py" "$work/providers" "$here/../../LICENSE" "$work/keycloak-themes.jar"
 docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v "$here/captcha-provider:/source:ro" -v "$work:/work" -w /work --entrypoint sh maven:3.9-eclipse-temurin-21 -ec '
     mkdir classes

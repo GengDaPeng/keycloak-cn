@@ -4,18 +4,9 @@
   <parent>
     <groupId>io.github.gengdapeng</groupId>
     <artifactId>keycloak-cn</artifactId>
-    <version>26.8.2-cn.1</version>
+    <version>26.8.2-cn.2</version>
   </parent>
   <artifactId>keycloak-cn-theme</artifactId>
-  <build>
-    <finalName>keycloak-cn-theme</finalName>
-    <resources>
-      <resource><directory>src/main/resources</directory></resource>
-      <resource>
-        <directory>..</directory>
-        <targetPath>META-INF</targetPath>
-        <includes><include>LICENSE</include></includes>
-      </resource>
-    </resources>
-  </build>
+  <!-- Keycloakify packages the theme with npm run build-keycloak-theme. -->
+  <packaging>pom</packaging>
 </project>

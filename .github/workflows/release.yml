@@ -35,6 +35,7 @@ jobs:
           [[ "$TAG" == "v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-cn\.[0-9]+$ ]]
           echo "major=${version%%.*}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          python3 tests/e2e/verify-providers.py verified LICENSE
           mkdir -p dist
           cp verified/keycloak-cn-spi.jar "dist/keycloak-cn-spi-$version.jar"
           cp verified/keycloak-cn-theme.jar "dist/keycloak-cn-theme-$version.jar"

@@ -17,8 +17,16 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/workspace" -v keycloak-cn-m2:/root/.m2 -w /workspace \
             maven:3.9-eclipse-temurin-21 mvn -B -ntp clean test package
+      - name: Build Keycloakify theme
+        working-directory: theme
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build-keycloak-theme
+      - name: Verify distribution archives
+        run: |
           mkdir verified
-          cp spi/target/keycloak-cn-spi.jar theme/target/keycloak-cn-theme.jar verified/
+          cp spi/target/keycloak-cn-spi.jar theme/dist_keycloak/keycloak-cn-theme.jar verified/
           python3 tests/e2e/verify-providers.py verified LICENSE
       - name: Build Keycloak image
         run: docker build --build-arg PROVIDER_SOURCE=verified --build-context verified=./verified -t keycloak-cn:test .
@@ -34,7 +42,7 @@ jobs:
             E2E_BROWSER_EXECUTABLE="$(command -v google-chrome)"
             export E2E_BROWSER_EXECUTABLE
           fi
-          tests/e2e/run-e2e.sh
+          E2E_VERIFIED_DIR="$PWD/verified" tests/e2e/run-e2e.sh
       - uses: actions/upload-artifact@v6
         if: always()
         with:

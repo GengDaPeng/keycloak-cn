@@ -235,6 +235,8 @@ class Mock(BaseHTTPRequestHandler):
         actual_provider, variant = STATE.codes.pop(code)
         require(actual_provider == provider, "code provider mismatch")
         access = secrets.token_urlsafe(20)
+        if provider == "feishu" and variant == "existing-email":
+            access = "e2e-stored-broker-token." + access
         STATE.access_tokens[access] = (provider, variant)
         if provider == "wechat":
             open_id = "wechat-open-second" if variant == "same-union" else "wechat-open"
@@ -314,6 +316,9 @@ class ResetMailbox(StreamRequestHandler):
                 if recipient == b"demo@example.test":
                     with STATE.lock:
                         STATE.count("resetEmail")
+                if recipient in {b"second@example.test", b"pool-0@example.test"}:
+                    with STATE.lock:
+                        STATE.count("verificationEmail")
             elif command == b"RCPT":
                 recipient = line.partition(b"<")[2].partition(b">")[0]
             elif command == b"QUIT":

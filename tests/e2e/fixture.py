@@ -69,6 +69,7 @@ realm["authenticationFlows"] += [
         "alias": "cn-e2e-link-existing", "providerId": "basic-flow", "topLevel": False,
         "authenticationExecutions": [
             {"authenticator": "idp-confirm-link", "requirement": "REQUIRED", "priority": 10},
+            {"authenticator": "idp-email-verification", "requirement": "DISABLED", "priority": 15},
             {"authenticator": "idp-username-password-form", "requirement": "REQUIRED", "priority": 20},
         ],
     },

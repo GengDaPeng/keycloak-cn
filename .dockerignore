@@ -2,8 +2,15 @@
 !pom.xml
 !LICENSE
 !spi/pom.xml
-!spi/src
 !spi/src/**
 !theme/pom.xml
-!theme/src
+!theme/package*.json
+!theme/components.json
+!theme/index.html
+!theme/tsconfig.json
+!theme/vite.config.ts
+!theme/context-exclusions.ftl
 !theme/src/**
+!theme/public/*.svg
+!theme/scripts/**
+!theme/licenses/**
