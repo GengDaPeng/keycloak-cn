@@ -7,11 +7,11 @@ Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainlan
 | 功能 | 默认行为 |
 | --- | --- |
 | 中文白标主题 | 左侧本地 SVG，右侧登录表单。支持系统深色模式、移动端横幅和 Realm 品牌配置 |
-| 密码与短信登录 | 在同一浏览器认证流内直接切换。短信网关需单独配置 |
+| 密码与短信登录 | 登录页内切换保留已填内容，无网络请求或页面刷新。短信网关需单独配置 |
 | 图形验证码 | 服务端生成 PNG，默认有效 180 秒，提交后单次消费 |
 | 短信验证码 | 默认有效 300 秒，最多试错 5 次，同一手机号每 60 秒可发一次 |
 | 发信网关 | 阿里云 `SendSms`、签名 Webhook、自定义 Java 发信器 |
-| 手机号与账号 | 精确匹配 `phone_number`，重复号码拒绝登录，自助注册默认关闭 |
+| 手机号与账号 | 手机号关联须唯一且已验证，自助注册默认关闭 |
 | 自助换绑 | Bearer 访问令牌受众和客户端白名单校验，验证绑定当前用户及目标号码 |
 | 第三方登录 | 微信、钉钉、企微 SPI；飞书使用 Keycloak 原生 OAuth v2 |
 
@@ -33,10 +33,23 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 1. 从 [GitHub Releases](https://github.com/GengDaPeng/keycloak-cn/releases) 下载同一版本的 SPI、主题 JAR 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`。
 2. 将两个 JAR 放到 Keycloak **26.8.2** 的 `providers/`，执行 `bin/kc.sh build --db=postgres`，然后按部署参数运行 `bin/kc.sh start --optimized`。
 3. 导入示例 Realm，或选择登录主题 `keycloak-cn`，启用国际化并设置默认语言 `zh-CN`。
-4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内依次加入内置 `Username Password Form` 和 `CN Phone SMS Login`，两项都是 `ALTERNATIVE`。在 Bindings 将该流程绑定为 Browser Flow。
+4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.2`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.3`，或跟随大版本滚动标签如 `26`。
+
+## 密码登录的账号标识
+
+示例账号可用已验证手机号 `13900001001` 和同一密码登录。密码、账号锁定和条件式通行密钥（Passkeys）由 Keycloak 处理。要求已识别用户重新确认密码时，页面只显示密码表单。
+
+| `loginIdentifierMode` | 关闭 Login with email | 打开 Login with email |
+| --- | --- | --- |
+| `all`（默认） | 用户名、已验证手机号 | 用户名、已验证手机号、邮箱 |
+| `phone` | 已验证手机号 | 已验证手机号、邮箱 |
+
+在 `cn-login` 的执行配置设置 `loginIdentifierMode`，也可设置 Realm 属性 `cn_login_identifier_mode` 或环境变量 `KC_CN_LOGIN_IDENTIFIER_MODE`，前者优先。邮箱开关位于 **Realm settings → Login → Login with email**。手机号必须唯一且已验证。在 `all` 模式下，未匹配的数字输入仍可作为已有用户名登录。
+
+纯短信流程可单独启用 `CN Phone SMS Login`（`cn-phone-otp`）。已有的双 `ALTERNATIVE` 流程也可继续使用内置 `Username Password Form` 和 `CN Phone SMS Login`，其页签通过服务端切换执行步骤。两种短信入口共享下列配置。
 
 ## 短信和手机号
 
@@ -59,7 +72,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 
 已有账号必须启用且 `phone_number_verified=true`，发码与登录时分别检查。未验证号码需由本人换绑或可信管理员确认。匿名端对符合条件及被拒发的号码使用相同提示、冷却与错码反馈。后台确认网关接收后才放行有效验证码。来源 IP 使用 Keycloak 连接地址，反向代理部署应正确配置受信代理，否则多个访问者可能共用代理的配额。
 
-启用 `allowRegistration` 后，未注册用户勾选确认并通过短信验证才会建号。系统创建随机用户名并写入 `phone_number_verified=true`。Realm 配置的补充资料、服务条款等 Required Actions 仍适用于这些用户。
+启用 `allowRegistration` 后，用户可以在密码登录页底部点击“使用短信验证码注册”，直接切到短信页签。未注册用户勾选建号确认并通过短信验证后，系统创建随机用户名并写入 `phone_number_verified=true`。如需引导新用户设置密码，在 Realm 的 **Authentication → Required actions** 中启用 **Update Password** 并设为默认动作；用户将在首次登录完成前设置密码。补充资料、服务条款等原生 Required Actions 同样适用。
 
 ### 阿里云短信
 
@@ -123,9 +136,9 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 
 `GET /realms/{realm}/cn-branding/config` 提供可选的名称、副标题、系统名、Logo 和背景。未配置字段使用内置主题。 [接口契约与 URL 规则](examples/branding-api.md)
 
-登录主题使用 Keycloakify 11.16.4、React、TypeScript、Vite、Tailwind CSS 和 shadcn/ui（Radix）。共享布局参考 shadcn/ui 的 `login-02`，桌面左图右表，900px 及以下显示横幅。常用表单使用 shadcn/ui 组件，其他内置页通过 Keycloakify 的 `DefaultPage` 复用上游逻辑。所有页面共享 `Template.tsx`。项目补齐了 26.8.2 的钱包页面和应用发起的邮箱验证，短信与本地图形码页通过 `KcContextExtensionPerPage` 接入。
+登录主题使用 Keycloakify 11.16.4、React、TypeScript、Vite、Tailwind CSS 和 shadcn/ui（Radix）。共享布局采用 shadcn/ui 的 `new-york`、`neutral` 和 `login-02`。桌面左图右表，低于 `lg`（64rem）时品牌区收为顶部横幅。主题维护密码登录、短信登录、本地图形验证码和钱包页面，其余登录页复用 Keycloakify 的 `DefaultPage`。所有页面共享 `Template.tsx` 和语言选择器。
 
-主题资源和图形验证码从本地加载，中文使用操作系统字体。镜像设置 `LIQUIBASE_ANALYTICS_ENABLED=false`。默认 Realm 未启用短信或第三方身份源。启用这些功能后，运行流量由配置决定。E2E 从空库启动前捕获 Keycloak 命名空间内的 DNS，并记录浏览器请求，短信和身份源使用沙盒 Mock。首次构建和测试安装需要拉取各自的依赖。
+主题资源和图形验证码从本地加载，中文使用操作系统字体。镜像设置 `LIQUIBASE_ANALYTICS_ENABLED=false`。示例 Realm 默认未配置短信网关和第三方身份源。启用这些功能后，运行流量由配置决定。E2E 从空库启动前捕获 Keycloak 命名空间内的 DNS，并记录浏览器请求，短信和身份源使用沙盒 Mock。首次构建和测试安装需要拉取各自的依赖。
 
 ## 构建、测试与上游升级
 
@@ -149,7 +162,7 @@ E2E 使用 Docker、Node 24、Python 3 和 Playwright Chromium。macOS 优先使
 
 1. 阅读 [Keycloak Release](https://github.com/keycloak/keycloak/releases) 与 [升级指南](https://www.keycloak.org/docs/latest/upgrading/index.html)。
 2. 同步修改父 POM 的 `keycloak.version`、Dockerfile 中的 Keycloak 镜像标签，以及根 POM、两个模块的父版本和主题的 npm 版本。
-   对照新版本原生登录页面和 `authChecker.js`，复核主题对钱包轮询及邮箱验证的适配。
+   对照新版本原生登录页面和 `authChecker.js`，复核钱包轮询和 `DefaultPage` 的邮箱验证流程。
 3. 备份数据库和 Realm 配置。在隔离环境完整重跑 Maven、容器和浏览器 E2E，再验证数据库升级与回滚。
 4. 推送已审查的 `v*-cn.*` 标签。发布流水线先运行与 CI 相同的完整验收。双架构镜像和 Release 附件使用本次验收上传的同一对 JAR。
 

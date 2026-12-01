@@ -13,7 +13,7 @@ keycloak="$prefix-keycloak"
 mock="$prefix-mock"
 wire="$prefix-wire"
 gateway="$prefix-gateway"
-mkdir -p "$shots"
+mkdir -p "$artifacts/screenshots"
 printf 'E2E evidence: %s\n' "$artifacts"
 
 cleanup() {
@@ -179,7 +179,7 @@ docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
 SELECT id AS test_subject FROM user_entity WHERE username='unverified' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset
 ALTER TABLE user_attribute ADD CONSTRAINT e2e_reject_revision CHECK (user_id <> :'test_subject' OR name <> 'cn_phone_rev');
 SQL
-E2E_SCREENSHOT_DIR="$shots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
+E2E_SCREENSHOT_DIR="$artifacts/screenshots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
 
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
@@ -204,3 +204,9 @@ docker cp "$wire:/tmp/keycloak-cn-dns.pcap" "$artifacts/dns.pcap"
 docker run --rm --network none -v "$artifacts:/evidence:ro" nicolaka/netshoot:v0.15 \
   tcpdump -nn -vv -T domain -r /evidence/dns.pcap > "$artifacts/dns.txt" 2>/dev/null
 python3 "$here/verify-dns.py" "$artifacts/dns.txt" | tee "$artifacts/network.log"
+
+screenshots=("$artifacts/screenshots/"*.png)
+[[ ${#screenshots[@]} -eq 7 ]]
+mkdir -p "$shots"
+cp "${screenshots[@]}" "$shots/"
+printf 'PASS 7 current screenshots published to %s\n' "$shots"

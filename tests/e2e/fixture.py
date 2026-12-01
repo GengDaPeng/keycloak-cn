@@ -14,6 +14,7 @@ realm["resetPasswordAllowed"] = True
 realm["users"][0]["credentials"][0]["value"] = password
 for username, phone, temporary in [
     *((f"pool-{i}", f"1390000110{i}", False) for i in range(6)),
+    ("sms-only", "13900001981", False),
     ("second", "13900001002", False),
     ("locked", "13900001003", False),
     ("first-login", "13900001004", True),
@@ -74,7 +75,7 @@ realm["authenticationFlows"] += [
         ],
     },
     {
-        "alias": "cn-e2e-captcha", "providerId": "basic-flow", "topLevel": True,
+        "id": "77dd5091-e8bd-48a6-9b04-422aa3a2bb98", "alias": "cn-e2e-captcha", "providerId": "basic-flow", "topLevel": True,
         "authenticationExecutions": [
             {"authenticator": "cn-local-captcha", "requirement": "REQUIRED", "priority": 10},
             {"authenticator": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20},
@@ -82,18 +83,29 @@ realm["authenticationFlows"] += [
     },
 ]
 
+for alias, providers in [
+    ("cn-e2e-sms-only", ["cn-phone-otp"]),
+    ("cn-e2e-legacy", ["auth-username-password-form", "cn-phone-otp"]),
+]:
+    realm["authenticationFlows"].append({
+        "id": alias, "alias": alias, "providerId": "basic-flow", "topLevel": True,
+        "authenticationExecutions": [
+            {"authenticator": provider, "requirement": "REQUIRED" if len(providers) == 1 else "ALTERNATIVE",
+             "priority": 10 * (i + 1)} for i, provider in enumerate(providers)
+        ],
+    })
+client_flows = {f["alias"]: f["id"] for f in realm["authenticationFlows"] if "id" in f}
+
 realm["clients"] = []
-for client, audience in [("cn-e2e", True), ("cn-e2e-forbidden", True), ("cn-e2e-no-aud", False), ("cn-e2e-captcha", False)]:
+for client, audience in [("cn-e2e", True), ("cn-e2e-forbidden", True), ("cn-e2e-no-aud", False), *((alias, False) for alias in client_flows)]:
     item = {
         "clientId": client, "enabled": True, "publicClient": True, "protocol": "openid-connect",
         "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
         "redirectUris": [origin + "/app"], "baseUrl": origin + "/app",
         "attributes": {"pkce.code.challenge.method": "S256", "id.token.signed.response.alg": "RS256"},
     }
-    if client == "cn-e2e-captcha":
-        # Representation import refers to flow IDs for client overrides.
-        realm["authenticationFlows"][-1]["id"] = "77dd5091-e8bd-48a6-9b04-422aa3a2bb98"
-        item["authenticationFlowBindingOverrides"] = {"browser": realm["authenticationFlows"][-1]["id"]}
+    if client in client_flows:
+        item["authenticationFlowBindingOverrides"] = {"browser": client_flows[client]}
     if audience:
         item["protocolMappers"] = [{
             "name": "Own phone audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",

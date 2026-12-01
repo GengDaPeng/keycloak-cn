@@ -1,2 +1,3 @@
 io.github.gengdapeng.keycloakcn.LocalCaptchaAuthenticator
 io.github.gengdapeng.keycloakcn.PhoneOtpAuthenticator
+io.github.gengdapeng.keycloakcn.CnLoginAuthenticatorFactory

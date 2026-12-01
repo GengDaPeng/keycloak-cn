@@ -3,11 +3,14 @@ package io.github.gengdapeng.keycloakcn;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import org.jboss.logging.Logger;
 import org.keycloak.executors.ExecutorsProvider;
+import org.keycloak.models.AbstractKeycloakTransaction;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.models.utils.KeycloakModelUtils;
 
 /** Keeps the public response independent of gateway latency and requires a successful delivery receipt. */
@@ -20,6 +23,14 @@ final class LoginSmsDelivery {
         var executor = session.getProvider(ExecutorsProvider.class).getExecutor("cn-login-sms");
         var factory = session.getKeycloakSessionFactory();
         var config = Map.copyOf(execution);
+        session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+            @Override protected void commitImpl() { enqueue(executor, factory, realmId, config, message, expiresAt); }
+            @Override protected void rollbackImpl() {}
+        });
+    }
+
+    private static void enqueue(Executor executor, KeycloakSessionFactory factory, String realmId,
+                                Map<String, String> config, SmsSender.Message message, long expiresAt) {
         if (!CAPACITY.tryAcquire()) {
             LOG.warn("SMS login delivery capacity exhausted");
             return;

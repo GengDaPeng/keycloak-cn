@@ -1,94 +1,20 @@
-import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Input } from "@/components/ui/input";
-import Template from "../Template";
-import { CaptchaField, CheckField, submitSecondaryIntent } from "../Fields";
+import Template, { FormHeading } from "../Template";
 import { MethodTabs, Social } from "../Methods";
+import { Notice } from "../Fields";
+import { PhoneOtpFields } from "../PhoneOtpFields";
+import { useCaptchaAction } from "../useCaptchaAction";
 import type { Page } from "../KcContext";
 
 export default function CnPhoneLogin({ kcContext, i18n }: Page<"cn-phone-login.ftl">) {
-    const { cnPhone, cnCooldownSeconds, url } = kcContext;
-    const { msg } = i18n;
-    const [phone, setPhone] = useState(cnPhone);
-    const [seconds, setSeconds] = useState(cnCooldownSeconds);
-    useEffect(() => {
-        if (!cnCooldownSeconds) return;
-        const end = Date.now() + cnCooldownSeconds * 1000;
-        const timer = setInterval(() => {
-            const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-            setSeconds(left);
-            if (!left) clearInterval(timer);
-        }, 500);
-        return () => clearInterval(timer);
-    }, [cnCooldownSeconds]);
-    const cooling = phone.trim() === cnPhone && seconds > 0;
+    const action = useCaptchaAction(kcContext, i18n);
+    const initialNotice = kcContext.message && (kcContext.message.type !== "warning" || !kcContext.isAppInitiatedAction)
+        ? <Notice {...kcContext.message} /> : null;
     return (
-        <Template
-            kcContext={kcContext}
-            i18n={i18n}
-            doUseDefaultCss={false}
-            headerNode={msg("cnSignIn")}
-            description={msg("cnSmsDescription")}
-            socialProvidersNode={
-                <Social social={kcContext.social} resourcesPath={url.resourcesPath} i18n={i18n} />
-            }
-        >
-            <MethodTabs ctx={kcContext} i18n={i18n} />
-            <form id="cn-phone-login" className="stack" action={url.loginAction} method="post">
-                <div className="field">
-                    <Label htmlFor="phone">{msg("cnPhoneLabel")}</Label>
-                    <Input
-                        id="phone"
-                        name="phone"
-                        type="tel"
-                        autoComplete="tel-national"
-                        maxLength={16}
-                        value={phone}
-                        dir="ltr"
-                        required
-                        onChange={(event) => setPhone(event.target.value)}
-                        placeholder={i18n.msgStr("cnPhonePlaceholder")}
-                    />
-                </div>
-                <CaptchaField id={kcContext.cnChallengeId} image={kcContext.cnCaptchaImage} i18n={i18n} />
-                <div className="field">
-                    <Label htmlFor="otp">{msg("cnOtpLabel")}</Label>
-                    <div className="flex gap-2">
-                        <Input
-                            id="otp"
-                            name="otp"
-                            inputMode="numeric"
-                            autoComplete="one-time-code"
-                            pattern="[0-9]{6}"
-                            maxLength={6}
-                            dir="ltr"
-                            required
-                        />
-                        <Button
-                            variant="outline"
-                            type="button"
-                            value="send"
-                            onClick={submitSecondaryIntent}
-                            disabled={cooling}
-                        >
-                            {cooling ? msg("cnRetryIn", String(seconds)) : msg("cnSendOtp")}
-                        </Button>
-                    </div>
-                </div>
-                {kcContext.cnAllowRegistration && (
-                    <CheckField
-                        name="confirmRegistration"
-                        value="true"
-                        defaultChecked={kcContext.cnConfirmRegistration}
-                    >
-                        {msg("cnConfirmRegistration")}
-                    </CheckField>
-                )}
-                <Button type="submit" name="intent" value="login">
-                    {msg("doLogIn")}
-                </Button>
-            </form>
+        <Template kcContext={kcContext} loginAction={action.loginAction} displayMessage={false} i18n={i18n} doUseDefaultCss={false} headerNode={null}>
+            <FormHeading title={i18n.msg("cnSignIn")} description={i18n.msg("cnSmsDescription")} />
+            <MethodTabs ctx={kcContext} i18n={i18n} busy={action.busy} />
+            <PhoneOtpFields action={action} initialNotice={initialNotice} kcContext={kcContext} i18n={i18n} />
+            <Social sessionLink={action.sessionLink} busy={action.busy} social={kcContext.social} resourcesPath={kcContext.url.resourcesPath} i18n={i18n} />
         </Template>
     );
 }

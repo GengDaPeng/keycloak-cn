@@ -30,8 +30,7 @@
       "topLevel": false,
       "builtIn": false,
       "authenticationExecutions": [
-        {"authenticator": "auth-username-password-form", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 10},
-        {"authenticator": "cn-phone-otp", "authenticatorFlow": false, "requirement": "ALTERNATIVE", "priority": 20}
+        {"authenticator": "cn-login", "authenticatorFlow": false, "requirement": "REQUIRED", "priority": 10}
       ]
     }
   ],

@@ -4,8 +4,11 @@ import jakarta.ws.rs.core.MultivaluedMap;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import org.keycloak.forms.login.LoginFormsProvider;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.utils.FormMessage;
 import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.storage.StorageId;
 import org.keycloak.authentication.authenticators.util.AuthenticatorUtils;
@@ -44,23 +47,39 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
 
     @Override
     public void authenticate(AuthenticationFlowContext context) {
+        show(context, initialPage(context));
+    }
+
+    static SmsPage initialPage(AuthenticationFlowContext context) {
         var issued = load(context);
-        show(context, settings(context), issued == null ? "" : issued.state().phone(), null, false, false);
+        return new SmsPage(issued == null ? "" : issued.state().phone(), null, false, false);
+    }
+
+    private void show(AuthenticationFlowContext context, SmsPage page) {
+        var form = context.form();
+        page.apply(context, form);
+        context.challenge(form.createForm("cn-phone-login.ftl"));
     }
 
     @Override
     public void action(AuthenticationFlowContext context) {
+        handleAction(context, page -> show(context, page));
+    }
+
+    static void handleAction(AuthenticationFlowContext context, Consumer<SmsPage> htmlChallenge) {
         var form = context.getHttpRequest().getDecodedFormParameters();
         var settings = settings(context);
         String phone = PhoneOtp.normalize(form.getFirst("phone"));
         boolean confirmed = "true".equals(form.getFirst("confirmRegistration"));
         String intent = form.getFirst("intent");
+        Consumer<SmsPage> redisplay = CaptchaActionResponse.requested(context, intent)
+                ? page -> page.response(context).challenge(context) : htmlChallenge;
         if ("refresh".equals(intent)) {
-            show(context, settings, phone, null, false, confirmed);
+            redisplay.accept(new SmsPage(phone, null, false, confirmed));
             return;
         }
         if (phone == null) {
-            show(context, settings, "", "cnPhoneInvalid", false, confirmed);
+            redisplay.accept(new SmsPage("", "cnPhoneInvalid", false, confirmed));
             return;
         }
 
@@ -70,14 +89,14 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
             String error = "send".equals(intent) ? send(context, settings, accounts, form, phone)
                     : verify(context, settings, accounts, form, phone, confirmed);
             if ("send".equals(intent) || error != null) {
-                show(context, settings, phone, error, error == null, confirmed);
+                redisplay.accept(new SmsPage(phone, error, error == null, confirmed));
             }
         } catch (IllegalArgumentException e) {
-            show(context, settings, phone, "cnSmsUnavailable", false, confirmed);
+            redisplay.accept(new SmsPage(phone, "cnSmsUnavailable", false, confirmed));
         }
     }
 
-    private String send(AuthenticationFlowContext context, CnSettings settings, PhoneAccounts accounts,
+    private static String send(AuthenticationFlowContext context, CnSettings settings, PhoneAccounts accounts,
                         MultivaluedMap<String, String> form, String phone) {
         var cache = context.getSession().singleUseObjects();
         if (!new LocalCaptchaService(cache).consume(scope(context), form.getFirst("challengeId"), form.getFirst("captcha"))) {
@@ -115,7 +134,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         return null;
     }
 
-    private String verify(AuthenticationFlowContext context, CnSettings settings, PhoneAccounts accounts,
+    private static String verify(AuthenticationFlowContext context, CnSettings settings, PhoneAccounts accounts,
                           MultivaluedMap<String, String> form, String phone, boolean confirmed) {
         var issued = load(context);
         if (issued == null || !issued.state().phone().equals(phone)) return "cnOtpRequired";
@@ -162,36 +181,52 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         return null;
     }
 
-    private boolean eligible(AuthenticationFlowContext context, UserModel user) {
+    private static boolean eligible(AuthenticationFlowContext context, UserModel user) {
         var current = context.getUser();
         return PhoneAccounts.verified(user) && user.isEnabled() && (current == null || current.getId().equals(user.getId()))
                 && AuthenticatorUtils.getDisabledByBruteForceEventError(context, user) == null;
     }
 
-    private void show(AuthenticationFlowContext context, CnSettings settings, String phone,
-                      String error, boolean sent, boolean confirmed) {
-        var captcha = newCaptcha(context, captchaTtl(settings));
-        String until = context.getAuthenticationSession().getAuthNote(NOTE + ".cooldownUntil");
-        var issued = load(context);
-        long remaining = until != null && issued != null && issued.state().phone().equals(phone)
-                ? Math.max(0, Long.parseLong(until) - Instant.now().getEpochSecond()) : 0;
-        var form = context.form()
-                .setAttribute("cnCooldownSeconds", remaining)
-                .setAttribute("cnChallengeId", captcha.challengeId())
-                .setAttribute("cnCaptchaImage", captcha.image())
-                .setAttribute("cnPhone", phone == null ? "" : phone)
-                .setAttribute("cnAllowRegistration", settings.flag("allowRegistration", false))
-                .setAttribute("cnConfirmRegistration", confirmed);
-        if (error != null) form.setError(error);
-        if (sent) form.setSuccess("cnOtpSent");
-        context.challenge(form.createForm("cn-phone-login.ftl"));
+    record SmsPage(String phone, String error, boolean sent, boolean confirmed) {
+        private String errorField() {
+            return switch (error) {
+                case "cnPhoneInvalid", "cnPhoneUnavailable" -> "phone";
+                case "cnCaptchaInvalid" -> "captcha";
+                case "cnOtpRequired", "cnOtpInvalid", "cnOtpLocked", "cnOtpExpired" -> "otp";
+                case "cnRegistrationConfirm" -> "confirmRegistration";
+                case null, default -> null;
+            };
+        }
+
+        CaptchaActionResponse response(AuthenticationFlowContext context) {
+            var captcha = newCaptcha(context, captchaTtl(settings(context)));
+            String until = context.getAuthenticationSession().getAuthNote(NOTE + ".cooldownUntil");
+            var issued = load(context);
+            long remaining = until != null && issued != null && issued.state().phone().equals(phone)
+                    ? Math.max(0, Long.parseLong(until) - Instant.now().getEpochSecond()) : 0;
+            return new CaptchaActionResponse(captcha.challengeId(), captcha.image(), phone == null ? "" : phone, remaining,
+                    error != null ? "error" : sent ? "sent" : "ok", sent ? "cnOtpSent" : error, errorField());
+        }
+
+        void apply(AuthenticationFlowContext context, LoginFormsProvider form) {
+            var data = response(context);
+            form.setAttribute("cnCooldownSeconds", data.cooldownSeconds())
+                    .setAttribute("cnChallengeId", data.challengeId())
+                    .setAttribute("cnCaptchaImage", data.captchaImage())
+                    .setAttribute("cnPhone", data.phone())
+                    .setAttribute("cnAllowRegistration", settings(context).flag("allowRegistration", false))
+                    .setAttribute("cnConfirmRegistration", confirmed);
+            if (data.field() != null) form.addError(new FormMessage(data.field(), error));
+            else if (error != null) form.setError(error);
+            else if (sent) form.setSuccess("cnOtpSent");
+        }
     }
 
-    private CnSettings settings(AuthenticationFlowContext context) {
+    static CnSettings settings(AuthenticationFlowContext context) {
         return new CnSettings("sms", configuration(context), context.getRealm());
     }
 
-    private Issued load(AuthenticationFlowContext context) {
+    private static Issued load(AuthenticationFlowContext context) {
         String note = context.getAuthenticationSession().getAuthNote(NOTE);
         if (note == null) return null;
         String[] fields = note.split(":", 7);
@@ -199,7 +234,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         return new Issued(state, fields[6]);
     }
 
-    private void stateNotes(AuthenticationFlowContext context, PhoneOtp.State state, String owner) {
+    private static void stateNotes(AuthenticationFlowContext context, PhoneOtp.State state, String owner) {
         String encoded = String.join(":", state.id(), state.phone(), state.salt(), state.hash(),
                 Long.toString(state.expiresAt()), Integer.toString(state.maxAttempts()), owner);
         context.getAuthenticationSession().setAuthNote(NOTE, encoded);

@@ -32,7 +32,7 @@ export function WalletLogin({ kcContext, i18n }: Page<"login-oid4vp.ftl">) {
                 ) : (
                     <div
                         id="oid4vp-qr-block"
-                        className="field text-center"
+                        className="flex flex-col gap-3 text-center"
                         data-oid4vp-wallet-url={crossDeviceWalletUrl}
                     >
                         <img
@@ -69,8 +69,8 @@ export function CredentialOffer({ kcContext, i18n }: Page<"oid4vc-credential-off
             headerNode={i18n.msg("credentialOfferTitle", name)}
             displayMessage={!messagesPerField.existsError("credentialOffer")}
         >
-            <ol className="stack text-sm">
-                <li className="field">
+            <ol className="flex flex-col gap-6 text-sm">
+                <li className="flex flex-col gap-3">
                     {i18n.msg("credentialOfferStep1", name)}
                     <img
                         className="mx-auto"
@@ -86,7 +86,7 @@ export function CredentialOffer({ kcContext, i18n }: Page<"oid4vc-credential-off
             </ol>
             <form
                 id="kc-cred-offer-settings-form"
-                className="stack"
+                className="flex flex-col gap-6"
                 method="post"
                 action={url.loginAction}
                 noValidate

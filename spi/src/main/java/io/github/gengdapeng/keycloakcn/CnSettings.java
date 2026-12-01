@@ -24,7 +24,8 @@ final class CnSettings {
     }
 
     String get(String name, String fallback) {
-        String key = area + "_" + name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase(Locale.ROOT);
+        String prefix = name.equals("loginIdentifierMode") ? "" : area + "_";
+        String key = prefix + name.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase(Locale.ROOT);
         switch (key) {
             case "sms_access_key_secret", "sms_aliyun_access_key_secret" -> {
                 String value = execution.get("aliyunAccessKeySecret");

@@ -2,7 +2,7 @@ import { useRef } from "react";
 import type { KcContext as Base } from "keycloakify/login/KcContext";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Separator } from "@/components/ui/separator";
+import { FieldSeparator } from "@/components/ui/field";
 import type { KcContext } from "./KcContext";
 import type { I18n } from "./i18n";
 
@@ -14,28 +14,29 @@ export function methodsFor(ctx: KcContext) {
         sms = find("cn-phone-otp");
     if (password && sms) return { password, sms, more: choices.length > 2 };
 }
-export function MethodTabs({ ctx, i18n }: { ctx: KcContext; i18n: I18n }) {
+export function MethodTabs({ ctx, i18n, busy }: { ctx: KcContext; i18n: I18n; busy?: boolean }) {
     const field = useRef<HTMLInputElement>(null);
     const methods = methodsFor(ctx);
     if (!methods) return null;
     return (
-        <form id="cn-methods" method="post" action={ctx.url.loginAction}>
-            <input ref={field} type="hidden" name="authenticationExecution" />
+        <>
+            <input form="cn-switch-method" ref={field} type="hidden" name="authenticationExecution" />
             <Tabs
+                id="cn-methods"
                 activationMode="manual"
                 value={ctx.pageId === "login.ftl" ? methods.password : methods.sms}
                 onValueChange={(id) => {
-                    if (!field.current) return;
+                    if (busy || !field.current) return;
                     field.current.value = id;
                     field.current.form?.requestSubmit();
                 }}
             >
                 <TabsList className="w-full" aria-label={i18n.msgStr("cnLoginMethods")}>
-                    <TabsTrigger value={methods.password}>{i18n.msg("cnPasswordTab")}</TabsTrigger>
-                    <TabsTrigger value={methods.sms}>{i18n.msg("cnSmsTab")}</TabsTrigger>
+                    <TabsTrigger value={methods.password} disabled={busy}>{i18n.msg("cnPasswordTab")}</TabsTrigger>
+                    <TabsTrigger value={methods.sms} disabled={busy}>{i18n.msg("cnSmsTab")}</TabsTrigger>
                 </TabsList>
             </Tabs>
-        </form>
+        </>
     );
 }
 const providers = {
@@ -50,22 +51,22 @@ function known(value: string): value is keyof typeof providers {
 
 export function Social({
     social,
+    sessionLink,
+    busy,
     resourcesPath,
     i18n,
 }: {
     social?: Base.Login["social"];
+    sessionLink?: (href: string) => string;
+    busy?: boolean;
     resourcesPath: string;
     i18n: I18n;
 }) {
     if (!social?.providers?.length) return null;
     return (
-        <section className="social space-y-3" aria-label={i18n.msgStr("cnOtherSignIn")}>
-            <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                <Separator className="flex-1" />
-                {i18n.msg("cnOtherSignIn")}
-                <Separator className="flex-1" />
-            </div>
-            <ul className="grid grid-cols-2 gap-2">
+        <>
+            <FieldSeparator>{i18n.msg("cnOtherSignIn")}</FieldSeparator>
+            <ul aria-label={i18n.msgStr("cnOtherSignIn")} className="social grid grid-cols-2 gap-2">
                 {social.providers.map((p) => {
                     const brand = known(p.alias) ? p.alias : known(p.providerId) ? p.providerId : undefined;
                     const label =
@@ -75,7 +76,7 @@ export function Social({
                     return (
                         <li key={p.alias}>
                             <Button asChild variant="outline" className="w-full">
-                                <a href={p.loginUrl} id={"social-" + p.alias}>
+                                <a inert={busy} href={sessionLink ? sessionLink(p.loginUrl) : p.loginUrl} id={"social-" + p.alias}>
                                     <svg aria-hidden="true">
                                         <use href={resourcesPath + "/dist/symbols.svg#" + (brand ?? "link")} />
                                     </svg>
@@ -86,6 +87,6 @@ export function Social({
                     );
                 })}
             </ul>
-        </section>
+        </>
     );
 }

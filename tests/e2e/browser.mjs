@@ -131,6 +131,26 @@ async function text(page, selector, expected) {
   assert.match(await element.innerText(), expected);
 }
 
+async function fieldError(page, name, expected) {
+  const field = '[data-slot="field"][data-invalid="true"]';
+  const error = '#input-error-' + name;
+  await text(page, field + ' > [data-slot="field-error"]' + error, expected);
+  const control = page.locator(field).filter({ has: page.locator(error) }).locator("#" + name);
+  assert.equal(await control.getAttribute("aria-invalid"), "true");
+  assert.equal(await control.getAttribute("aria-describedby"), error.slice(1));
+  const inputBox = await control.boundingBox();
+  assert.ok((await page.locator(error).boundingBox()).y >= inputBox.y + inputBox.height);
+  assert.equal(await page.locator('[data-slot="alert"]:visible').count(), 0);
+}
+
+async function fieldCleared(page, name) {
+  const control = page.locator("#" + name);
+  assert.equal(await control.getAttribute("aria-invalid"), "false");
+  assert.equal(await control.getAttribute("aria-describedby"), null);
+  assert.equal(await control.evaluate(el => el.closest('[data-slot="field"]').hasAttribute("data-invalid")), false);
+  assert.equal(await page.locator("#input-error-" + name).count(), 0);
+}
+
 // axe leaves text over artwork for manual review. Sample the actual rendered backdrop
 // beneath each brand text range, with only the lettering temporarily transparent.
 async function brandContrast(page) {
@@ -156,7 +176,9 @@ async function brandContrast(page) {
       const range = document.createRange();
       range.selectNodeContents(label);
       const style = getComputedStyle(label);
-      const foreground = luminance(...style.color.match(/[0-9.]+/g).slice(0, 3).map(Number));
+      context.fillStyle = style.color;
+      context.fillRect(0, 0, 1, 1);
+      const foreground = luminance(...context.getImageData(0, 0, 1, 1).data);
       let ratio = Infinity;
       for (const rect of range.getClientRects()) {
         for (let y = Math.max(0, Math.floor(rect.top - bounds.top)); y < Math.min(image.height, rect.bottom - bounds.top); y++) {
@@ -174,24 +196,34 @@ async function brandContrast(page) {
 }
 
 const axePath = createRequire(import.meta.url).resolve("axe-core/axe.min.js");
-async function capture(page, filename) {
+async function checkPageContrast(page, filename, fullAudit = false) {
   await page.addScriptTag({ path: axePath });
-  const result = await page.evaluate(async () => {
-    const { violations, passes, incomplete } = await window.axe.run(document, { runOnly: ["color-contrast"] });
+  const result = await page.evaluate(async fullAudit => {
+    // Measure the rendered scheme after shadcn's color transitions have settled.
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.allSettled(document.getAnimations()
+      .filter(animation => animation instanceof CSSTransition)
+      .map(animation => animation.finished));
+    const { violations, passes, incomplete } = await window.axe.run(document, fullAudit ? {} : { runOnly: ["color-contrast"] });
     return {
       failures: violations.flatMap(rule => rule.nodes.map(node => [node.target, node.failureSummary])),
-      checked: passes.flatMap(rule => rule.nodes).length,
-      manual: incomplete.flatMap(rule => rule.nodes).length,
+      checked: passes.filter(rule => rule.id === "color-contrast").flatMap(rule => rule.nodes).length,
+      manual: incomplete.filter(rule => rule.id === "color-contrast").flatMap(rule => rule.nodes).length,
     };
-  });
-  assert.deepEqual(result.failures, [], filename + " rendered text contrast: " + JSON.stringify(result.failures));
+  }, fullAudit);
+  assert.deepEqual(result.failures, [], filename + " axe violations: " + JSON.stringify(result.failures));
   assert.ok(result.checked > 0, filename + " has no measurable text");
   const brand = await brandContrast(page);
   for (const { id, ratio, threshold } of brand) {
     assert.ok(Number.isFinite(ratio) && ratio >= threshold, filename + " " + id + " contrast " + ratio + " < " + threshold);
   }
-  pass(filename + ": axe contrast " + result.checked + " measured, " + result.manual
+  pass(filename + (fullAudit ? ": full axe audit passed; " : ": ") + "axe contrast " + result.checked + " measured, " + result.manual
     + " indeterminate; artwork background sampled " + brand.map(item => item.id + "=" + item.ratio.toFixed(2)).join(", "));
+}
+
+async function capture(page, filename, fullAudit = false) {
+  await checkPageContrast(page, filename, fullAudit);
   await page.screenshot({ path: screenshotDir + "/" + filename + ".png", fullPage: true });
 }
 
@@ -201,20 +233,167 @@ async function accountLogin(page, username, passphrase = password) {
   await page.locator("#kc-login").click();
 }
 
-async function switchOnce(page, label, expected, absent) {
-  let navigationCount = 0;
-  const count = request => {
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigationCount++;
-  };
-  page.on("request", count);
+async function switchOnce(page, label, expected, absent, registrationButton) {
+  await page.waitForLoadState("networkidle");
+  let navigations = 0;
+  const requests = [];
+  const onRequest = request => requests.push(request.resourceType());
+  const onNavigate = frame => { if (frame === page.mainFrame()) navigations++; };
+  const tabs = page.getByRole("tablist");
+  const position = await tabs.boundingBox();
+  const heading = page.locator("#kc-page-title");
+  const subtitle = page.locator("header p");
+  const titleY = (await heading.boundingBox()).y;
+  const subtitleBefore = await subtitle.boundingBox();
+  page.on("framenavigated", onNavigate);
+  page.on("request", onRequest);
   try {
-    await page.locator("#cn-methods").getByRole("tab", { name: label }).click();
+    const tab = tabs.getByRole("tab", { name: label });
+    await (registrationButton ?? tab).click();
     await visible(page, expected);
-    assert.equal(await page.locator(absent).count(), 0);
-    assert.equal(await page.locator("#kc-select-credential-form").count(), 0);
-    assert.equal(navigationCount, 1, "Tab submits the selected authentication execution directly");
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await tab.getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator(absent).isVisible(), false);
+    assert.equal(await page.locator(absent).evaluate(el => getComputedStyle(el.closest('[role="tabpanel"]')).display), "none");
+    assert.equal((await heading.boundingBox()).y, titleY, "title moved on tab switch");
+    const subtitleAfter = await subtitle.boundingBox();
+    assert.equal(subtitleAfter.y, subtitleBefore.y, "subtitle moved on tab switch");
+    assert.deepEqual(await tabs.boundingBox(), { ...position, y: position.y + subtitleAfter.height - subtitleBefore.height },
+      "tab position must follow the subtitle's natural line count");
+    if (registrationButton) assert.equal(await page.locator("#phone").evaluate(el => el === document.activeElement), true);
+    assert.equal(navigations, 0, "main-frame navigations on tab switch");
+    assert.deepEqual(requests, [], "network requests on tab switch");
   } finally {
-    page.off("request", count);
+    page.off("framenavigated", onNavigate);
+    page.off("request", onRequest);
+  }
+}
+
+async function verifySlider(flow, smsLabel = "短信验证码") {
+  const { page } = flow;
+  const slider = page.locator('[role="tablist"] > [aria-hidden="true"]');
+  const start = await slider.boundingBox();
+  assert.ok(start && start.width > 0);
+  await slider.evaluate(el => {
+    window.sliderSamples = [];
+    const sample = () => window.sliderSamples.push(el.getBoundingClientRect().x);
+    el.addEventListener("transitionrun", () => {
+      const record = () => {
+        sample();
+        if (el.getAnimations().some(a => a.playState === "running")) requestAnimationFrame(record);
+      };
+      requestAnimationFrame(record);
+    }, { once: true });
+  });
+  await switchOnce(page, smsLabel, "#cn-phone-login", "#kc-form-login");
+  await slider.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const end = await slider.boundingBox();
+  assert.equal(end.x - start.x, start.width);
+  assert.ok(await page.evaluate(([a, b]) => window.sliderSamples.some(x => x > a && x < b), [start.x, end.x]));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(await slider.evaluate(el => getComputedStyle(el).transitionProperty), "none");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  pass("slider traversed " + start.width + "px with intermediate frames; reduced motion removes the transition");
+}
+
+async function partialAction(page, button, intent) {
+  const before = await page.evaluate(() => {
+    window.partialImage = document.querySelector("#cn-captcha-image");
+    return {
+      image: window.partialImage.src, id: document.querySelector('[name="challengeId"]').value,
+      action: window.partialImage.closest("form").action,
+    };
+  });
+  let navigations = 0;
+  const onNavigation = frame => { if (frame === page.mainFrame()) navigations++; };
+  page.on("framenavigated", onNavigation);
+  try {
+    const [response] = await Promise.all([page.waitForResponse(r => r.url() === before.action && r.request().method() === "POST"), button.click()]);
+    const request = response.request();
+    assert.equal(request.resourceType(), "fetch");
+    assert.equal(request.headers()["x-requested-with"], "fetch");
+    assert.equal(request.headers().accept, "application/json");
+    assert.equal(new URLSearchParams(request.postData()).get("intent"), intent);
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()["content-type"], /^application\/json/i);
+    assert.match(response.headers()["cache-control"], /no-store/);
+    const data = await response.json();
+    assert.deepEqual(Object.keys(data).sort(), ["captchaImage", "challengeId", "cooldownSeconds", "field", "messageKey", "phone", "status"]);
+    assert.equal(data.field, ({ cnPhoneInvalid: "phone", cnCaptchaInvalid: "captcha" })[data.messageKey] ?? null);
+    assert.notEqual(data.challengeId, before.id);
+    assert.ok(data.captchaImage.startsWith("data:image/png;base64,") && data.captchaImage !== before.image);
+    await page.waitForFunction(id => document.querySelector('[name="challengeId"]')?.value === id, data.challengeId);
+    assert.equal(await page.evaluate(() => window.partialImage === document.querySelector("#cn-captcha-image")), true, "lost document or image node");
+    assert.ok(await page.locator("#cn-captcha-image").getAttribute("src") === data.captchaImage);
+    assert.equal(await page.locator("#captcha").inputValue(), "");
+    assert.equal(navigations, 0, "main-frame navigations on " + intent);
+    return data;
+  } finally {
+    page.off("framenavigated", onNavigation);
+  }
+}
+
+function refresh(page, image = false) {
+  return partialAction(page, image ? page.locator("#cn-captcha-image") : page.getByRole("button", { name: "换一张", exact: true }), "refresh");
+}
+
+async function verifyBusyRefresh(page) {
+  const action = await page.locator("#cn-phone-login").evaluate(form => form.action);
+  const matches = url => url.href === action;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let requests = 0;
+  await page.route(matches, async route => {
+    requests++;
+    await gate;
+    await route.continue();
+  });
+  const refreshImage = refresh(page, true);
+  try {
+    await page.waitForFunction(() => {
+      const controls = document.querySelectorAll('#cn-phone-login button[value="refresh"], #cn-phone-login button[value="send"]');
+      return controls.length === 3 && [...controls].every(button => button.disabled);
+    });
+    await page.locator('#cn-phone-login button[value="send"]').evaluate(button => button.click());
+  } finally {
+    release();
+    await refreshImage;
+    await page.unroute(matches);
+  }
+  assert.equal(requests, 1);
+  pass("one in-flight refresh disables both refresh controls and SMS send, with a single POST");
+}
+
+async function verifyExpiredFallback() {
+  for (const accept of ["application/json", "text/html"]) {
+    const flow = await begin();
+    const { page } = flow;
+    await smsPage(flow);
+    await flow.context.clearCookies();
+    const action = await page.locator("#cn-phone-login").evaluate(form => form.action);
+    if (accept === "text/html") {
+      // Exercise an HTML responder using Keycloak's own content negotiation.
+      await page.route(url => url.href === action, route => route.continue({
+        headers: { ...route.request().headers(), accept },
+      }), { times: 1 });
+    }
+    const requests = [];
+    page.on("request", request => {
+      if (request.method() === "POST") requests.push([request.resourceType(), new URLSearchParams(request.postData()).get("intent")]);
+    });
+    const [expired, native] = await Promise.all([
+      page.waitForResponse(r => r.url() === action && r.request().resourceType() === "fetch"),
+      page.waitForNavigation(),
+      page.getByRole("button", { name: "换一张", exact: true }).click(),
+    ]);
+    assert.equal(expired.status(), 400);
+    assert.equal(expired.headers()["content-type"].split(";")[0], accept);
+    assert.match(native.headers()["content-type"], /^text\/html/);
+    await visible(page, "#kc-page-title");
+    assert.deepEqual(requests, [["fetch", "refresh"], ["document", "refresh"]]);
+    assert.equal(await page.evaluate(() => window.kcContext.pageId), "error.ftl");
+    await flow.context.close();
+    pass("missing session (" + accept + "): one native form POST preserves intent and displays Keycloak's error page");
   }
 }
 
@@ -266,7 +445,7 @@ async function smsPage(flow) {
 async function sendSms(page, phone, solve = true) {
   await page.locator("#phone").fill(phone);
   if (solve) await answerCaptcha(page);
-  await page.getByRole("button", { name: "获取验证码", exact: true }).click();
+  return partialAction(page, page.getByRole("button", { name: "获取验证码", exact: true }), "send");
 }
 
 // Exercise the server-side throttle even when the real UI has disabled the resend control.
@@ -397,37 +576,73 @@ async function completeProfile(page, identity) {
   await form.locator('[type="submit"]').first().click();
 }
 
-async function verifyContrast(page) {
-  const pairs = await page.evaluate(() => {
-    const style = getComputedStyle(document.documentElement);
-    const properties = [
-      ["--foreground", "--background", 4.5], ["--muted-foreground", "--background", 4.5],
-      ["--muted-foreground", "--muted", 4.5], ["--primary-foreground", "--primary", 4.5],
-      ["--link", "--background", 4.5], ["--danger", "--danger-bg", 4.5],
-      ["--warning", "--warning-bg", 4.5], ["--success", "--success-bg", 4.5], ["--input-border", "--background", 3],
-      ["--ring", "--background", 3],
-    ];
-    return properties.map(([fore, back, threshold]) => [fore, style.getPropertyValue(fore).trim(),
-      style.getPropertyValue(back).trim(), threshold]);
-  });
-  const luminance = color => {
-    assert.match(color, /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i);
-    const hex = color.length === 4 ? [...color.slice(1)].map(value => value.repeat(2)).join("") : color.slice(1);
-    const rgb = [...Buffer.from(hex, "hex")].map(value => value / 255)
-      .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
-    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-  };
-  for (const [name, a, b, threshold] of pairs) {
-    const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
-    assert.ok((light + 0.05) / (dark + 0.05) >= threshold, name + " fails AA contrast");
-  }
+async function verifyInputFocus(page, selector) {
+  const radius = await page.evaluate(() =>
+    CSSNumericValue.parse(getComputedStyle(document.documentElement).getPropertyValue("--radius").trim()).toString());
+  assert.equal(radius, "0.625rem");
+  const input = page.locator(selector);
+  await input.focus();
+  await page.waitForFunction(selector => {
+    const input = document.querySelector(selector);
+    return input.matches(":focus-visible") && getComputedStyle(input).boxShadow.includes("0px 0px 0px 3px");
+  }, selector);
+  assert.notEqual(await input.evaluate(el => getComputedStyle(el).outlineStyle), "solid");
 }
 
-async function brokerLogin(provider, expectedId) {
+// Compare the upstream form controls with the rendered shadcn controls in the same browser.
+async function formStyles(page, input, submit) {
+  await page.mouse.move(0, 0);
+  await verifyInputFocus(page, input);
+  return page.evaluate(async ([input, submit]) => {
+    const controls = [document.querySelector(input), document.querySelector(submit)];
+    await Promise.all(controls.flatMap(el => el.getAnimations().map(animation => animation.finished)));
+    return controls.map(el => {
+      const css = getComputedStyle(el);
+      return [css.height, css.borderRadius, css.borderColor, css.backgroundColor, css.color,
+        css.boxShadow, css.fontSize, css.fontWeight, css.paddingInlineStart, css.paddingInlineEnd];
+    });
+  }, [input, submit]);
+}
+
+async function verifyLanguageSelect(page) {
+  const trigger = page.locator('[data-slot="select-trigger"]');
+  for (const [label, tag, title] of [[/^English$/, "en", /^Sign in$/], [/^中文\s*[(（]简体[)）]$/, "zh-CN", /^登录$/]]) {
+    assert.equal(await page.locator("select").count(), 0);
+    await trigger.click();
+    const menu = page.locator('[data-slot="select-content"]');
+    await menu.waitFor();
+    assert.equal(await page.locator("select").count(), 0);
+    const animation = await menu.evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.animationName, parseFloat(style.animationDuration), style.borderRadius, style.boxShadow];
+    });
+    assert.notEqual(animation[0], "none");
+    assert.ok(animation[1] > 0 && parseFloat(animation[2]) > 0 && animation[3] !== "none");
+    const [navigation] = await Promise.all([
+      page.waitForNavigation(),
+      menu.getByRole("option", { name: label }).click(),
+    ]);
+    assert.ok(navigation?.ok());
+    await text(page, "#kc-page-title", title);
+    assert.equal(await page.locator("html").getAttribute("lang"), tag);
+    assert.match(await trigger.innerText(), label);
+    assert.equal(await page.locator("select").count(), 0);
+  }
+  pass("shadcn Select: animated popover, no native select, real Chinese → English → Chinese navigations");
+}
+
+async function brokerLogin(provider, expectedId, phone) {
   const flow = await begin();
+  await smsPage(flow);
+  await refresh(flow.page);
+  if (phone) {
+    assert.equal((await sendSms(flow.page, phone)).status, "sent");
+    await text(flow.page, '[role="status"]', /验证码已发送/);
+  }
+  await switchOnce(flow.page, "密码登录", "#kc-form-login", "#cn-phone-login");
   await flow.page.locator("#social-" + provider).click();
   if (!expectedId) {
-    await visible(flow.page, '[role="alert"]');
+    await visible(flow.page, "#kc-error-message .instruction");
     assert.notEqual(new URL(flow.page.url()).pathname, "/app");
     assert.equal(await flow.page.locator("#kc-form-login").count(), 0);
     await flow.context.close();
@@ -452,7 +667,7 @@ async function verifyProductionCaptcha() {
     ]);
     await visible(flow.page, "#kc-page-title");
     if (await flow.page.locator("#cn-captcha-image").count()) {
-      await text(flow.page, '[role="alert"]', /图形验证码错误/);
+      await fieldError(flow.page, "captcha", /图形验证码错误/);
       rejected++;
     } else {
       assert.equal(await flow.page.locator("#kc-form-login").count(), 1,
@@ -531,7 +746,7 @@ async function verifyRegistrationScript() {
   }, 201);
   await adminWrite("PUT", executions, { ...step, requirement: "REQUIRED" }, 204);
   await adminWrite("PUT", "", { registrationAllowed: true, registrationFlow: alias }, 204);
-  const flow = await begin();
+  const flow = await begin({ client: "cn-e2e-legacy" });
   await flow.page.route(/^https:\/\/www\.google\.com\/recaptcha\/api\.js(?:\?|$)/, route =>
     route.fulfill({ contentType: "application/javascript", body: "document.documentElement.dataset.recaptchaFixture = 'loaded'" }));
   await flow.page.locator('a[href*="registration"]').click();
@@ -542,17 +757,82 @@ async function verifyRegistrationScript() {
   pass("official registration reCAPTCHA execution supplies its cross-origin script and site key; local script fixture executed");
 }
 
+async function verifyPhonePassword(subject) {
+  const number = "13900001001";
+  await realmSettings({ cn_login_identifier_mode: "phone" });
+  const { failureFactor } = await adminGet();
+  await adminWrite("PUT", "", { loginWithEmailAllowed: false, failureFactor: 1 }, 204);
+  const flow = await begin();
+  const page = flow.page;
+  assert.equal(await page.locator('label[for="username"]').innerText(), "手机号");
+  assert.equal(await page.locator("#username").getAttribute("type"), "tel");
+  assert.equal(await page.locator("#username").getAttribute("placeholder"), "请输入 11 位手机号");
+  await accountLogin(page, "demo");
+  await text(page, "#input-error", /账号或密码错误/);
+  const failures = "/attack-detection/brute-force/users/" + subject;
+  const previousFailures = (await adminGet(failures)).numFailures ?? 0;
+  const [failureResponse] = await Promise.all([
+    page.waitForResponse(response => response.request().isNavigationRequest() && response.request().method() === "POST"),
+    accountLogin(page, number, "incorrect"),
+  ]);
+  await text(page, "#input-error", /账号或密码错误/);
+  assert.equal(await page.locator("#username").inputValue(), number);
+  for (const html of [await failureResponse.text(), await page.content()]) {
+    assert.ok(!/\bdemo\b/i.test(html), "internal username in the password error response");
+  }
+  await waitFor(() => adminGet(failures), result => result.disabled && result.numFailures === previousFailures + 1, "native lockout of the phone owner");
+  await smsPage(flow);
+  assert.equal(await page.locator("#input-error").isVisible(), false);
+  await switchOnce(page, "密码登录", "#kc-form-login", "#cn-phone-login");
+  await accountLogin(page, number);
+  await visible(page, "#input-error");
+  assert.equal(await page.locator("#username").inputValue(), number);
+  assert.deepEqual(await page.evaluate(() => [window.kcContext.cnActiveTab, window.kcContext.cnSmsTabEnabled]), ["password", true]);
+  assert.ok(!/\bdemo\b/i.test(await page.content()), "internal username on the locked account challenge");
+  await adminWrite("DELETE", failures, undefined, 204);
+  await adminWrite("PUT", "", { failureFactor }, 204);
+  await accountLogin(page, number);
+  assert.equal((await exchange(flow)).claims.sub, subject);
+  await flow.context.close();
+
+  await adminWrite("PUT", "", { loginWithEmailAllowed: true }, 204);
+  const email = await begin();
+  assert.equal(await email.page.locator('label[for="username"]').innerText(), "手机号或邮箱");
+  await accountLogin(email.page, "demo@example.test");
+  assert.equal((await exchange(email)).claims.sub, subject);
+  await email.context.close();
+  await realmSettings({ cn_login_identifier_mode: "" });
+  pass("phone mode rejects ordinary username; wrong password echoes only the mobile number and locks its owner through native brute-force protection; mobile and realm-enabled email authenticate");
+}
+
+async function verifyStandaloneSms() {
+  const legacy = await begin({ client: "cn-e2e-legacy" });
+  for (const [name, id] of [["短信验证码", "cn-phone-login.ftl"], ["密码登录", "login.ftl"]]) {
+    await Promise.all([legacy.page.waitForNavigation(), legacy.page.getByRole("tab", { name }).click()]);
+    await legacy.page.waitForFunction(id => window.kcContext?.pageId === id, id);
+  }
+  await legacy.context.close();
+  const solo = await begin({ client: "cn-e2e-sms-only" });
+  assert.equal(await solo.page.evaluate(() => window.kcContext.pageId), "cn-phone-login.ftl");
+  assert.equal(await solo.page.getByRole("tab").count(), 0);
+  await sendSms(solo.page, "13900001981");
+  await text(solo.page, '[role="status"]', /验证码已发送/);
+  await submitCode(solo.page, (await sms("13900001981")).code);
+  assert.equal((await exchange(solo)).claims.preferred_username, "sms-only");
+  await solo.context.close();
+  pass("legacy ALTERNATIVE tabs navigate both directions; standalone cn-phone-otp exchanges a real SMS proof for an OIDC token");
+}
+
+async function assertSmsResponse(page) {
+  assert.equal(await page.evaluate(() => window.kcContext.pageId), "login.ftl");
+  assert.equal(await page.getByRole("tab", { name: "短信验证码" }).getAttribute("aria-selected"), "true");
+}
+
 async function verifySandbox() {
-  const [phoneExecution] = (await adminGet("/authentication/flows/cn-browser-forms/executions"))
-    .filter(item => item.providerId === "cn-phone-otp");
   const protectedConfig = {
-    alias: "e2e-protected-sms", config: {
-      aliyunAccessKeySecret: process.env.E2E_ALIYUN_SECRET, accessKeySecret: randomBytes(32).toString("hex"),
-      webhookSecret: process.env.E2E_WEBHOOK_SECRET, otpTtlSeconds: "300",
-    },
+    accessKeyId: "e2e-aliyun", aliyunAccessKeySecret: process.env.E2E_ALIYUN_SECRET, accessKeySecret: randomBytes(32).toString("hex"),
+    webhookSecret: process.env.E2E_WEBHOOK_SECRET, otpTtlSeconds: "300",
   };
-  const saved = await adminWrite("POST", "/authentication/executions/" + phoneExecution.id + "/config", protectedConfig, 201);
-  const configId = new URL(saved.headers.get("location")).pathname.split("/").pop();
   const viewer = await token(oidc, { client_id: "admin-cli", grant_type: "password", username: "viewer", password });
   const [viewerUser] = await adminGet("/users?username=viewer&exact=true");
   const [management] = await adminGet("/clients?clientId=realm-management");
@@ -560,22 +840,28 @@ async function verifySandbox() {
   assert.deepEqual(grants.map(r => r.name), ["view-realm"]);
   const viewerHeaders = { Authorization: "Bearer " + viewer.access_token };
   await status(await fetch(adminUrl + "/users", { headers: viewerHeaders }), 403, "viewer cannot query users");
-  for (const path of ["/authentication/config/" + configId,
-    "/authentication/executions/" + phoneExecution.id + "/config/" + configId]) {
-    const result = await json(adminUrl + path, { headers: viewerHeaders });
-    assert.equal(result.config.otpTtlSeconds, "300");
-    for (const key of ["aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
-      assert.ok(/^\*+$/.test(result.config[key]), key + " must be redacted");
+  for (const [alias, provider] of [["cn-browser-forms", "cn-login"], ["cn-e2e-sms-only", "cn-phone-otp"]]) {
+    const phoneExecution = (await adminGet("/authentication/flows/" + alias + "/executions")).find(step => step.providerId === provider);
+    const config = { alias: "protected-" + provider, config: protectedConfig };
+    const saved = await adminWrite("POST", "/authentication/executions/" + phoneExecution.id + "/config", config, 201);
+    const configId = new URL(saved.headers.get("location")).pathname.split("/").pop();
+    for (const path of ["/authentication/config/" + configId,
+      "/authentication/executions/" + phoneExecution.id + "/config/" + configId]) {
+      const result = await json(adminUrl + path, { headers: viewerHeaders });
+      assert.equal(result.config.otpTtlSeconds, "300");
+      for (const key of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
+        assert.ok(/^\*+$/.test(result.config[key]), key + " must be redacted");
+      }
     }
   }
-  pass("view-realm only admin sees masks on both execution configuration endpoints");
+  pass("view-realm masks all four sensitive fields on both configuration endpoints for cn-login and cn-phone-otp");
 
   const desktop = await begin();
   const page = desktop.page;
   await visible(page, "#kc-form-login");
   const publicContext = await page.evaluate(() => JSON.stringify(window.kcContext));
-  for (const secret of ["aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
-    assert.ok(!publicContext.includes(protectedConfig.config[secret]), "Private SMS setting in browser context: " + secret);
+  for (const secret of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
+    assert.ok(!publicContext.includes(protectedConfig[secret]), "Private SMS setting in browser context: " + secret);
   }
   const hero = await page.locator(".hero").boundingBox();
   const work = await page.locator(".work").boundingBox();
@@ -585,24 +871,36 @@ async function verifySandbox() {
   assert.equal(await page.locator("#brand-background").evaluate(async img => { await img.decode(); return img.naturalWidth > 0; }), true);
   assert.equal(await page.locator("#username").getAttribute("autocomplete"), "username");
   assert.equal(await page.locator("#webauth").count(), 0);
-  await verifyContrast(page);
+  await verifyLanguageSelect(page);
+  const loginStyles = await formStyles(page, "#username", "#kc-login");
   await capture(page, "01-default-desktop");
   assert.equal(externalRequests.size, 0, "empty branding must not request external resources");
   await accountLogin(page, "demo", "this-password-is-incorrect");
   await text(page, '[role="alert"]', /账号或密码错误/);
+  for (const name of ["username", "password"]) {
+    const input = page.locator('[data-slot="field"][data-invalid="true"] #' + name);
+    assert.equal(await input.getAttribute("aria-invalid"), "true");
+    assert.equal(await input.getAttribute("aria-describedby"), "input-error");
+  }
+  assert.equal(await page.locator('[data-slot="alert"]:visible').count(), 0);
   await capture(page, "02-incorrect-password");
-  await accountLogin(page, "demo");
+  await accountLogin(page, "13900001001");
   const demo = await exchange(desktop);
   await desktop.context.close();
   pass("default desktop, no fake IdPs, Chinese password error, password login, RS256 + PKCE");
 
+  await verifyPhonePassword(demo.claims.sub);
+
   const english = await begin({ locale: "en", browser: { locale: "en" } });
   await text(english.page, "#kc-page-title", /^Sign in$/);
+  await visible(english.page, '[data-slot="input-group"] > #password[data-slot="input-group-control"]');
+  await visible(english.page, '[data-slot="input-group-addon"][data-align="inline-end"] button[aria-controls="password"]');
   await english.page.locator("#password").fill("visibility-test");
   await english.page.locator('button[aria-controls="password"]').click();
   assert.equal(await english.page.locator("#password").getAttribute("type"), "text");
   await english.page.locator('button[aria-controls="password"]').click();
   assert.equal(await english.page.locator("#password").getAttribute("type"), "password");
+  await verifySlider(english, "SMS code");
   await english.context.close();
   pass("English login, password visibility toggle in both directions");
 
@@ -627,17 +925,14 @@ async function verifySandbox() {
   await emailCheck.context.close();
   const emailAction = await begin({ action: "VERIFY_EMAIL" });
   await accountLogin(emailAction.page, "pool-0");
-  await visible(emailAction.page, "#kc-verify-email-form");
   await text(emailAction.page, ".panel > .instruction", /pool-0@example.test/);
   const beforeSend = (await stats()).verificationEmail;
-  await emailAction.page.locator("#kc-verify-email-form button[type=submit]").first().click();
+  await emailAction.page.locator("#kc-info a").click();
   await waitFor(stats, s => s.verificationEmail > beforeSend, "application-initiated verification email");
-  await visible(emailAction.page, "#kc-resend");
-  await emailAction.page.locator("#kc-cancel").click();
-  await emailAction.page.waitForURL(url => url.pathname === "/app");
+  await visible(emailAction.page, "#kc-info a");
   await emailAction.context.close();
   await adminWrite("PUT", "/users/" + checkUser.id, { emailVerified: true, requiredActions: [] }, 204);
-  pass("upstream terms accepted; email verification delivered in ordinary and application-initiated flows, resend and cancel available");
+  pass("upstream terms accepted; email verification delivered in ordinary and application-initiated flows via DefaultPage");
 
   const badPkce = await begin();
   await accountLogin(badPkce.page, "demo");
@@ -652,7 +947,16 @@ async function verifySandbox() {
   assert.equal(await passkeys.page.locator("#webauth input[name=signature]").count(), 1);
   await visible(passkeys.page, "#authenticateWebAuthnButton");
   await passkeys.page.waitForFunction(() => window.passkeyRequest?.mediation === "conditional" && window.passkeyRequest.challenge > 0);
+  await smsPage(passkeys);
+  await verifyBusyRefresh(passkeys.page);
+  await assertSmsResponse(passkeys.page);
+  await passkeys.page.waitForFunction(() => window.passkeyRequest?.mediation === "conditional" && window.passkeyRequest.challenge > 0);
+  await switchOnce(passkeys.page, "密码登录", "#kc-form-login", "#cn-phone-login");
+  await visible(passkeys.page, "#authenticateWebAuthnButton");
+  await accountLogin(passkeys.page, "demo");
+  assert.equal((await exchange(passkeys)).claims.sub, demo.claims.sub);
   await passkeys.context.close();
+  pass("password form and conditional passkey request survive in-place image refresh; password exchanges for original OIDC subject");
   await adminWrite("PUT", "", { webAuthnPolicyPasswordlessRpEntityName: "Sandbox", webAuthnPolicyPasswordlessPasskeysEnabled: false }, 204);
   pass("passkey policy off/on: normal autocomplete vs live conditional WebAuthn request and assertion form");
 
@@ -660,11 +964,11 @@ async function verifySandbox() {
   const quota = await begin();
   await smsPage(quota);
   for (const number of ["13900001021", "13900001022"]) {
-    await sendSms(quota.page, number);
+    const sent = await sendSms(quota.page, number);
     await text(quota.page, '[role="status"]', /如果该手机号符合登录条件/);
     await sms(number);
     if (number === "13900001021") {
-      const initial = await quota.page.evaluate(() => window.kcContext.cnCooldownSeconds);
+      const initial = sent.cooldownSeconds;
       assert.ok(initial > 0 && initial <= 3);
       await quota.page.getByRole("button", { name: "获取验证码", exact: true }).waitFor({ timeout: 5000 });
       pass("configured 3s countdown expires and re-enables resend");
@@ -681,41 +985,73 @@ async function verifySandbox() {
   await realmSettings({ cn_sms_send_cooldown_seconds: String(cooldown) });
   const smsFlow = await begin();
   const smsTab = smsFlow.page;
-  await smsPage(smsFlow);
+  await smsTab.locator("#username").fill("typed-identifier");
+  await smsTab.locator("#password").fill("typed-password");
+  await verifySlider(smsFlow);
+  await smsTab.locator("#phone").fill("13900001001");
+  await smsTab.locator("#otp").fill("123456");
   await switchOnce(smsTab, "密码登录", "#kc-form-login", "#cn-phone-login");
+  assert.equal(await smsTab.locator("#username").inputValue(), "typed-identifier");
+  assert.equal(await smsTab.locator("#password").inputValue(), "typed-password");
   await smsPage(smsFlow);
+  assert.equal(await smsTab.locator("#phone").inputValue(), "13900001001");
+  assert.equal(await smsTab.locator("#otp").inputValue(), "123456");
+  await smsTab.locator("#otp").fill("");
+  await smsTab.locator("#phone").fill("");
   assert.equal(await smsTab.locator('#cn-phone-login :is(input,button)[type="submit"]').count(), 1);
   await capture(smsTab, "03-sms-login");
+  await sendSms(smsTab, "123", false);
+  await fieldError(smsTab, "phone", /有效的中国大陆手机号/);
+  await smsTab.locator("#phone").fill("13900001001");
+  await fieldCleared(smsTab, "phone");
   const previousChallenge = await smsTab.locator('input[name="challengeId"]').inputValue();
   const previousAnswer = captchaAnswer(previousChallenge);
   await smsTab.locator("#captcha").fill("ZZZZZ");
   await sendSms(smsTab, "13900001001", false);
-  await text(smsTab, '[role="alert"]', /图形验证码错误/);
+  await fieldError(smsTab, "captcha", /图形验证码错误/);
   await smsTab.locator('input[name="challengeId"]').evaluate((input, value) => { input.value = value; }, previousChallenge);
   await smsTab.locator("#captcha").fill(previousAnswer);
+  await fieldCleared(smsTab, "captcha");
   await sendSms(smsTab, "13900001001", false);
-  await text(smsTab, '[role="alert"]', /图形验证码错误/);
+  await fieldError(smsTab, "captcha", /图形验证码错误/);
   const oldImage = await smsTab.locator("#cn-captcha-image").getAttribute("src");
-  await smsTab.getByRole("button", { name: "换一张" }).click();
+  await refresh(smsTab);
+  await fieldCleared(smsTab, "captcha");
+  await assertSmsResponse(smsTab);
   assert.notEqual(await smsTab.locator("#cn-captcha-image").getAttribute("src"), oldImage);
-  await sendSms(smsTab, "13900001001");
+  assert.equal(await smsTab.getByRole("alert").count(), 0);
+  const sent = await sendSms(smsTab, "13900001001");
   await text(smsTab, '[role="status"]', /验证码已发送/);
+  await assertSmsResponse(smsTab);
+  await switchOnce(smsTab, "密码登录", "#kc-form-login", "#cn-phone-login");
+  assert.equal(await smsTab.getByRole("status").count(), 0);
+  await smsPage(smsFlow);
   const sendControl = smsTab.locator('button[value="send"]');
-  const initialSeconds = await smsTab.evaluate(() => window.kcContext.cnCooldownSeconds);
+  const initialSeconds = sent.cooldownSeconds;
   assert.ok(initialSeconds >= cooldown - 5 && initialSeconds <= cooldown);
   await text(smsTab, 'button[value="send"]', /1[01][0-9] 秒后重发|120 秒后重发/);
   const delivered = await sms("13900001001");
   assert.equal(delivered.provider, "aliyun");
+  // The success notice is visible only after delivery, outside the initial SMS screenshot.
+  for (const colorScheme of ["dark", "light"]) {
+    await smsTab.emulateMedia({ colorScheme });
+    await smsTab.waitForFunction(dark => document.documentElement.classList.contains("dark") === dark, colorScheme === "dark");
+    await checkPageContrast(smsTab, "SMS delivery notice (" + colorScheme + ")");
+  }
   await submitDuringCooldown(smsTab, "13900001001");
   await text(smsTab, '[role="alert"]', /发送过于频繁/);
   assert.equal((await stats()).aliyun, 3);
   await submitCode(smsTab, delivered.code === "000000" ? "000001" : "000000");
-  await text(smsTab, '[role="alert"]', /短信验证码错误/);
+  await fieldError(smsTab, "otp", /短信验证码错误/);
+  await smsTab.locator("#otp").fill("111111");
+  await fieldCleared(smsTab, "otp");
   assert.equal(await sendControl.isDisabled(), true, "wrong SMS code preserves the configured cooldown");
-  await smsTab.getByRole("button", { name: "换一张" }).click();
+  await refresh(smsTab);
   assert.equal(await sendControl.isDisabled(), true, "refreshing the CAPTCHA preserves the cooldown");
   await smsTab.reload();
   await visible(smsTab, "#otp");
+  await assertSmsResponse(smsTab);
+  assert.equal(await smsTab.evaluate(() => window.kcContext.cnActiveTab), "sms");
   const remaining = await smsTab.evaluate(() => window.kcContext.cnCooldownSeconds);
   assert.ok(remaining > 60 && remaining <= initialSeconds);
   assert.equal(await sendControl.isDisabled(), true);
@@ -724,7 +1060,7 @@ async function verifySandbox() {
   assert.equal((await exchange(smsFlow)).claims.sub, demo.claims.sub);
   await smsFlow.context.close();
   pass("configured 120s resend countdown survives incorrect OTP, CAPTCHA refresh and page reload; Enter submits SMS login");
-  pass("one navigation per login tab, refreshed PNG, wrong CAPTCHA and replay denied, ACS3 verified, cooldown and SMS PKCE login");
+  pass("zero requests and zero main-frame navigations per tab switch, both forms and tab position preserved, refreshed PNG, wrong CAPTCHA and replay denied, ACS3 verified, cooldown and SMS PKCE login");
 
   const locked = await begin();
   await smsPage(locked);
@@ -769,7 +1105,10 @@ async function verifySandbox() {
   assert.equal(await standalone.page.locator('form:has(#captcha) :is(input,button)[type="submit"]').count(), 1);
   await standalone.page.locator("#captcha").fill("ZZZZZ");
   await standalone.page.getByRole("button", { name: "继续" }).click();
-  await text(standalone.page, '[role="alert"]', /图形验证码错误/);
+  await fieldError(standalone.page, "captcha", /图形验证码错误/);
+  await refresh(standalone.page, true);
+  await fieldCleared(standalone.page, "captcha");
+  assert.equal(await standalone.page.getByRole("alert").count(), 0);
   await answerCaptcha(standalone.page);
   await standalone.page.locator("#captcha").press("Enter");
   await visible(standalone.page, "#kc-form-login");
@@ -779,16 +1118,32 @@ async function verifySandbox() {
   pass("standalone CAPTCHA rejects bad answers; Enter submits verification and advances to password login");
 
   await realmSettings({ cn_sms_provider: "webhook", cn_sms_endpoint: "http://mock:9000/mock/webhook", cn_sms_allow_registration: "true" });
+  const updatePasswordPath = "/authentication/required-actions/UPDATE_PASSWORD";
+  const updatePassword = await adminGet(updatePasswordPath);
+  await adminWrite("PUT", updatePasswordPath, { ...updatePassword, enabled: true, defaultAction: true }, 204);
+  const englishRegistration = await begin({ locale: "en" });
+  await text(englishRegistration.page, '#kc-form-login [data-slot="field-description"]', /^Don't have an account\? Sign up with SMS$/);
+  await englishRegistration.context.close();
   const register = await begin();
-  await smsPage(register);
+  await text(register.page, '#kc-form-login [data-slot="field-description"]', /^还没有账号？ 使用短信验证码注册$/);
+  await switchOnce(register.page, "短信验证码", "#cn-phone-login", "#kc-form-login",
+    register.page.getByRole("button", { name: "使用短信验证码注册" }));
   await sendSms(register.page, "13900001008");
   const registrationCode = await sms("13900001008");
   assert.equal(registrationCode.provider, "webhook");
   await submitCode(register.page, registrationCode.code);
-  await text(register.page, '[role="alert"]', /请勾选确认/);
+  await fieldError(register.page, "confirmRegistration", /请勾选确认/);
   assert.equal((await phoneUsers("13900001008")).length, 0);
   await register.page.getByRole("checkbox", { name: /确认创建新账号/ }).check();
+  await fieldCleared(register.page, "confirmRegistration");
   await submitCode(register.page, registrationCode.code);
+  await visible(register.page, '#password-new, form input[name="email"]');
+  if (await register.page.locator('form input[name="email"]').isVisible()) await completeProfile(register.page, "sms-registered");
+  await visible(register.page, "#kc-passwd-update-form");
+  const registeredPassword = password + "-registered";
+  await register.page.locator("#password-new").fill(registeredPassword);
+  await register.page.locator("#password-confirm").fill(registeredPassword);
+  await register.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
   await completeProfile(register.page, "sms-registered");
   const created = await exchange(register);
   const registered = await phoneUsers("13900001008");
@@ -796,26 +1151,30 @@ async function verifySandbox() {
   assert.equal(registered[0].id, created.claims.sub);
   assert.deepEqual(registered[0].attributes.phone_number_verified, ["true"]);
   await register.context.close();
-  pass("Webhook HMAC verified and explicit confirmation creates exactly one verified user");
+  await adminWrite("PUT", updatePasswordPath, updatePassword, 204);
+  const registeredLogin = await begin();
+  await accountLogin(registeredLogin.page, "13900001008", registeredPassword);
+  assert.equal((await exchange(registeredLogin)).claims.sub, created.claims.sub);
+  await registeredLogin.context.close();
+  pass("SMS registration switches locally and focuses phone; consent creates one verified user; default Update Password and subsequent password login succeed");
+
+  await verifyStandaloneSms();
+  await verifyExpiredFallback();
 
   const firstLogin = await begin();
   await accountLogin(firstLogin.page, "first-login");
   await visible(firstLogin.page, "#password-new");
   assert.equal(await firstLogin.page.getByRole("checkbox").isChecked(), false);
-  await visible(firstLogin.page, ".notice-warning svg.lucide-triangle-alert");
-  await capture(firstLogin.page, "04-forced-password-update");
+  await visible(firstLogin.page, '[data-slot="alert"][role="status"].bg-card.text-card-foreground svg.lucide-triangle-alert');
+  await capture(firstLogin.page, "04-forced-password-update", true);
   await firstLogin.page.emulateMedia({ colorScheme: "dark" });
   await firstLogin.page.waitForFunction(() => document.documentElement.classList.contains("dark"));
-  const darkWarning = await firstLogin.page.evaluate(async () => {
-    const result = await window.axe.run(".notice-warning", { runOnly: ["color-contrast"] });
-    return { violations: result.violations.length, measured: result.passes.some(rule => rule.nodes.length > 0) };
-  });
-  assert.deepEqual(darkWarning, { violations: 0, measured: true });
-  pass("amber warning with triangle icon meets AA on the rendered password update page in light and dark modes");
+  await verifyInputFocus(firstLogin.page, "#password-new");
+  await checkPageContrast(firstLogin.page, "04-forced-password-update (dark)", true);
   const newPassword = password + "-updated";
   await firstLogin.page.locator("#password-new").fill(newPassword);
   await firstLogin.page.locator("#password-confirm").fill(newPassword);
-  await firstLogin.page.locator("#kc-passwd-update-form button[name=login]").click();
+  await firstLogin.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
   const updated = await exchange(firstLogin);
   assert.equal(updated.claims.preferred_username, "first-login");
   await firstLogin.context.close();
@@ -827,7 +1186,7 @@ async function verifySandbox() {
   await logout.check();
   await forceAgain.page.locator("#password-new").fill(newPassword + "-2");
   await forceAgain.page.locator("#password-confirm").fill(newPassword + "-2");
-  await forceAgain.page.locator("#kc-passwd-update-form button[name=login]").click();
+  await forceAgain.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
   const retained = await exchange(forceAgain);
   assert.notEqual(retained.session_state, updated.session_state);
   const invalidated = await fetch(oidc + "/token", { method: "POST", body: new URLSearchParams({
@@ -845,7 +1204,7 @@ async function verifySandbox() {
   assert.equal(await aia.page.getByRole("checkbox").isChecked(), false);
   await aia.page.locator("#password-new").fill(newPassword + "-3");
   await aia.page.locator("#password-confirm").fill(newPassword + "-3");
-  await aia.page.locator("#kc-passwd-update-form button[name=login]").click();
+  await aia.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
   await exchange(aia);
   await token(oidc, { client_id: "cn-e2e", grant_type: "refresh_token", refresh_token: retained.refresh_token });
   await aia.context.close();
@@ -861,8 +1220,13 @@ async function verifySandbox() {
   pass("unmodified Keycloakify OTP setup renders its upstream fields in the shared Chinese theme");
 
   const reset = await begin();
+  await smsPage(reset);
+  await refresh(reset.page);
+  await switchOnce(reset.page, "密码登录", "#kc-form-login", "#cn-phone-login");
   await reset.page.getByRole("link", { name: /忘记密码/ }).click();
   await visible(reset.page, "#kc-reset-password-form");
+  assert.deepEqual(await formStyles(reset.page, "#username", "#kc-reset-password-form [type=submit]"), loginStyles);
+  pass("DefaultPage reset input and submit match the rendered shadcn Input and Button");
   await reset.context.close();
 
   const mobile = await begin({ browser: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: "dark" } });
@@ -870,10 +1234,12 @@ async function verifySandbox() {
   const mobileWork = await mobile.page.locator(".work").boundingBox();
   assert.ok(mobileHero.y < mobileWork.y && mobileHero.width === mobileWork.width);
   assert.equal(await mobile.page.evaluate(() => document.documentElement.scrollWidth), 390);
-  await verifyContrast(mobile.page);
+  await verifyInputFocus(mobile.page, "#username");
   await capture(mobile.page, "05-mobile-dark");
+  await smsPage(mobile);
+  await switchOnce(mobile.page, "密码登录", "#kc-form-login", "#cn-phone-login");
   await mobile.context.close();
-  pass("password reset template, mobile dark mode and WCAG AA contrast tokens in both schemes");
+  pass("password reset template, mobile dark mode and rendered text contrast and official input focus ring");
 
   await realmSettings({
     cn_branding_name: "示例产品",
@@ -904,6 +1270,9 @@ async function verifySandbox() {
   await text(branding.page, "#brand-subtitle", /一个账号，访问你的应用与服务/);
   await branding.page.locator(".has-background").waitFor();
   await capture(branding.page, "06-dynamic-brand");
+  await branding.page.emulateMedia({ colorScheme: "dark" });
+  await branding.page.waitForFunction(() => document.documentElement.classList.contains("dark"));
+  await checkPageContrast(branding.page, "06-dynamic-brand (dark)");
   await realmSettings(Object.fromEntries(Object.keys((await adminGet()).attributes)
     .filter(name => name.startsWith("cn_branding_")).map(name => [name, ""])));
   await branding.context.close();
@@ -1018,13 +1387,29 @@ async function verifySandbox() {
   for (const provider of ["wechat", "dingtalk", "wecom", "feishu"]) {
     await adminWrite("POST", "/identity-provider/instances", await brokerConfig(provider), 201);
   }
+  async function checkSocialGap(page, lastRow) {
+    const gap = await page.evaluate(selector =>
+      document.querySelector('[data-slot="field-separator-content"]').getBoundingClientRect().top -
+      document.querySelector(selector).getBoundingClientRect().bottom, lastRow);
+    assert.ok(gap > 0 && gap <= 32, "last login row to other sign-in methods: " + gap + "px");
+    pass(lastRow + " to other sign-in methods gap = " + gap + "px");
+  }
+  await realmSettings({ cn_sms_allow_registration: "false" });
+  const registrationOff = await begin();
+  assert.equal(await registrationOff.page.locator('#kc-form-login [data-slot="field-description"]').count(), 0);
+  await checkSocialGap(registrationOff.page, "#kc-login");
+  await registrationOff.context.close();
+  await realmSettings({ cn_sms_allow_registration: "true" });
   const identities = await begin();
   const names = { wechat: "微信", dingtalk: "钉钉", wecom: "企业微信", feishu: "飞书" };
   for (const [provider, name] of Object.entries(names)) {
     assert.equal((await identities.page.locator("#social-" + provider).innerText()).trim(), name);
   }
+  await checkSocialGap(identities.page, '#kc-form-login [data-slot="field-description"]');
   await capture(identities.page, "07-identity-providers");
   await smsPage(identities);
+  await refresh(identities.page);
+  await assertSmsResponse(identities.page);
   assert.equal(await identities.page.locator(".social li").count(), 4);
   await identities.context.close();
 
@@ -1037,13 +1422,13 @@ async function verifySandbox() {
 
   await variant("wechat", "missing-union");
   await brokerLogin("wechat", null);
-  const wechat = await brokerLogin("wechat", "wechat-union-e2e");
+  const wechat = await brokerLogin("wechat", "wechat-union-e2e", "13900001991");
   await variant("wechat", "same-union");
   assert.equal(await brokerLogin("wechat", "wechat-union-e2e"), wechat);
   pass("WeChat GET exchange, missing unionid denied and different openid maps to same unionid account");
-  await brokerLogin("dingtalk", "ding-union-e2e");
+  await brokerLogin("dingtalk", "ding-union-e2e", "13900001992");
   pass("DingTalk JSON token exchange, x-acs-dingtalk-access-token and unionId binding");
-  const wecom = await brokerLogin("wecom", "wecom-app:member-e2e");
+  const wecom = await brokerLogin("wecom", "wecom-app:member-e2e", "13900001993");
   assert.equal(await brokerLogin("wecom", "wecom-app:member-e2e"), wecom);
   assert.equal((await stats()).wecomToken, 1);
   await variant("wecom", "refresh");
@@ -1052,7 +1437,7 @@ async function verifySandbox() {
   await variant("wecom", "external");
   await brokerLogin("wecom", null);
   pass("WeCom member binding, application token cache, refresh retry and external account denied");
-  await brokerLogin("feishu", "feishu-open-e2e");
+  await brokerLogin("feishu", "feishu-open-e2e", "13900001994");
   pass("Feishu native Keycloak oauth2 with data.open_id linked and RS256 ID token issued");
   const feishu = await adminGet("/identity-provider/instances/feishu");
   await adminWrite("PUT", "/identity-provider/instances/feishu", { ...feishu, storeToken: true, firstBrokerLoginFlowAlias: "cn-e2e-link" }, 204);
@@ -1064,9 +1449,9 @@ async function verifySandbox() {
   await link.page.getByRole("link", { name: /忘记密码/ }).click();
   const resetForm = link.page.locator("#kc-reset-password-form");
   const resetUser = resetForm.locator('input[name="username"]');
-  assert.equal(await resetUser.getAttribute("type"), "hidden");
+  await resetUser.waitFor({ state: "visible" });
   assert.equal(await resetUser.inputValue(), "demo");
-  await resetForm.getByRole("button").click();
+  await resetForm.locator("[type=submit]").click();
   await waitFor(stats, s => s.resetEmail === 1, "SMTP delivery for existing linked identity");
   assert.equal(await resetForm.count(), 0);
   await link.context.close();
