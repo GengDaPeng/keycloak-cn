@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.gengdapeng</groupId>
+  <artifactId>keycloak-cn</artifactId>
+  <version>26.8.2-cn.1</version>
+  <packaging>pom</packaging>
+  <name>Keycloak CN</name>
+  <url>https://github.com/GengDaPeng/keycloak-cn</url>
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
+  </licenses>
+  <modules>
+    <module>spi</module>
+    <module>theme</module>
+  </modules>
+  <properties>
+    <keycloak.version>26.8.2</keycloak.version>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.build.outputTimestamp>2026-11-30T00:00:00Z</project.build.outputTimestamp>
+    <junit.version>5.14.3</junit.version>
+  </properties>
+  <build>
+    <finalName>keycloak-cn</finalName>
+    <pluginManagement>
+      <plugins>
+        <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.14.1</version></plugin>
+        <plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.4</version></plugin>
+        <plugin><artifactId>maven-jar-plugin</artifactId><version>3.4.2</version></plugin>
+        <plugin><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>

@@ -1,0 +1,146 @@
+# Keycloak CN
+
+面向中国大陆部署的 Keycloak 26.8.2 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
+
+Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainland China phone verification, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
+
+| 功能 | 默认行为 |
+| --- | --- |
+| 中文白标主题 | 左侧本地 SVG，右侧登录表单。支持系统深色模式、移动端横幅和 Realm 品牌配置 |
+| 密码与短信登录 | 在同一浏览器认证流内直接切换。短信网关需单独配置 |
+| 图形验证码 | 服务端生成 PNG，默认有效 180 秒，提交后单次消费 |
+| 短信验证码 | 默认有效 300 秒，最多试错 5 次，同一手机号每 60 秒可发一次 |
+| 发信网关 | 阿里云 `SendSms`、签名 Webhook、自定义 Java 发信器 |
+| 手机号与账号 | 精确匹配 `phone_number`，重复号码拒绝登录，自助注册默认关闭 |
+| 自助换绑 | Bearer 访问令牌受众和客户端白名单校验，验证绑定当前用户及目标号码 |
+| 第三方登录 | 微信、钉钉、企微 SPI；飞书使用 Keycloak 原生 OAuth v2 |
+
+## Docker 本地体验
+
+```sh
+docker compose up --build -d
+docker compose logs -f keycloak-cn
+```
+
+[示例 Realm 账号中心](http://localhost:8080/realms/cn-example/account/) 可用 `demo` 和 `keycloak-local-demo` 登录。[管理后台](http://localhost:8080/admin/) 使用 `admin` 和 `keycloak-local-admin`。这组公开凭据用于回环地址上的本地体验。正式部署请配置独立凭据、TLS 和公开主机名。
+
+Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker compose down` 停止服务，数据库卷默认保留，启动导入只创建尚不存在的 Realm。可通过 `DEMO_PORT` 修改本地端口。
+
+## 独立 JAR 安装
+
+**生产导入前务必移除 `realm-cn-example.json` 中的 `users` 示例测试账号段。** 该段会创建带有公开口令的启用账号。
+
+1. 从 [GitHub Releases](https://github.com/GengDaPeng/keycloak-cn/releases) 下载同一版本的 SPI、主题 JAR 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`。
+2. 将两个 JAR 放到 Keycloak **26.8.2** 的 `providers/`，执行 `bin/kc.sh build --db=postgres`，然后按部署参数运行 `bin/kc.sh start --optimized`。
+3. 导入示例 Realm，或选择登录主题 `keycloak-cn`，启用国际化并设置默认语言 `zh-CN`。
+4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内依次加入内置 `Username Password Form` 和 `CN Phone SMS Login`，两项都是 `ALTERNATIVE`。在 Bindings 将该流程绑定为 Browser Flow。
+5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
+
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.1`，或跟随大版本滚动标签如 `26`。
+
+## 短信和手机号
+
+普通参数依次读取认证器执行配置、Realm 属性和环境变量。下表的 Realm 属性转成大写并加 `KC_` 即为对应环境变量。阿里云签名密钥与 Webhook 共享密钥仅从标记为 secret 的执行配置或指定环境变量读取。换绑 REST 没有绑定认证器执行，须从环境注入密钥。普通 Realm 属性会出现在管理导出中，请勿保存密钥。
+
+| 认证器配置 | Realm 属性 | 默认值或用途 |
+| --- | --- | --- |
+| `provider` | `cn_sms_provider` | `disabled`，启用时填 `aliyun`、`webhook` 或自定义 ID |
+| `endpoint` | `cn_sms_endpoint` | 阿里云见下文；Webhook 必填完整 URL |
+| `captchaTtlSeconds` | `cn_sms_captcha_ttl_seconds` | 180 秒 |
+| `otpTtlSeconds` | `cn_sms_otp_ttl_seconds` | 300 秒 |
+| `maxAttempts` | `cn_sms_max_attempts` | 5 次 |
+| `sendCooldownSeconds` | `cn_sms_send_cooldown_seconds` | 60 秒，Realm 内按手机号共享 |
+| `maxSendsPerIp` | `cn_sms_max_sends_per_ip` | 同一来源 IP 的滑动窗口内最多 10 次有效图形码发码请求，跨手机号累计 |
+| `ipWindowSeconds` | `cn_sms_ip_window_seconds` | 600 秒，每个请求单独计时 |
+| `phoneAttribute` | `cn_sms_phone_attribute` | `phone_number` |
+| `allowRegistration` | `cn_sms_allow_registration` | `false` |
+
+将已绑定号码存为 11 位 ASCII 数字，例如 `13900001001`，登录输入也接受 `+86`。手机号和 `phone_number_verified` 在 User Profile 中应仅允许管理员编辑。扩展会拒绝使用允许用户自行修改这两个属性的 User Profile 配置。接入外部目录或 IdP Mapper 时也应维护属性写入权限和号码唯一性。
+
+已有账号必须启用且 `phone_number_verified=true`，发码与登录时分别检查。未验证号码需由本人换绑或可信管理员确认。匿名端对符合条件及被拒发的号码使用相同提示、冷却与错码反馈。后台确认网关接收后才放行有效验证码。来源 IP 使用 Keycloak 连接地址，反向代理部署应正确配置受信代理，否则多个访问者可能共用代理的配额。
+
+启用 `allowRegistration` 后，未注册用户勾选确认并通过短信验证才会建号。系统创建随机用户名并写入 `phone_number_verified=true`。Realm 配置的补充资料、服务条款等 Required Actions 仍适用于这些用户。
+
+### 阿里云短信
+
+将 `provider` 设为 `aliyun`。使用最小权限 RAM 凭据授权 `dysms:SendSms`，准备已审批的短信签名和使用 `code` 变量的模板。
+
+| 认证器配置 | 配置来源 |
+| --- | --- |
+| `accessKeyId` | `cn_sms_access_key_id` |
+| `aliyunAccessKeySecret`（也接受执行字段 `accessKeySecret`） | 仅支持受保护执行配置或环境变量 `KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET` |
+| `signName` | `cn_sms_sign_name` |
+| `templateCode` | `cn_sms_template_code` |
+
+默认端点为 `https://dysmsapi.aliyuncs.com/`。HTTPS 专有云可用 `endpoint` 覆盖。扩展使用 OpenAPI V3 `ACS3-HMAC-SHA256`，在 HTTP 200 且 JSON `Code=OK` 时确认提交成功。密钥可通过容器环境变量注入。 [阿里云 SendSms](https://next.api.aliyun.com/api/Dysmsapi/2017-05-25/SendSms) · [OpenAPI V3 签名](https://www.alibabacloud.com/help/en/sdk/product-overview/v3-request-structure-and-signature)
+
+### 签名 Webhook
+
+将 `provider` 设为 `webhook`，配置 `endpoint`，在执行密钥字段 `webhookSecret` 或环境变量 `KC_CN_SMS_WEBHOOK_SECRET` 中设置共享密钥。接收端收到 `POST application/json`，字段为 `requestId`、Unix 秒整数 `timestamp`、`phone`、字符串 `code`、`scene`（`login` 或 `own-phone`）及整数 `ttlSeconds`。
+
+| 请求头 | 值 |
+| --- | --- |
+| `X-Keycloak-CN-Timestamp` | 与 JSON 一致的 Unix 秒 |
+| `X-Keycloak-CN-Request-Id` | 与 JSON 一致的请求 ID |
+| `X-Keycloak-CN-Signature` | `sha256=<小写十六进制>` |
+
+使用 UTF-8 密钥对 `timestamp + "." + requestId + "." + 原始 HTTP body` 执行 HMAC-SHA256。接收端应比对签名、校验请求时间窗口，按请求 ID 去重，并在可靠接收后返回 2xx。扩展的短信和三个自定义身份源端点默认要求 HTTPS。仅在隔离测试中显式设置 `KC_CN_ALLOW_INSECURE_HTTP=true` 才允许明文 HTTP。生产环境应关闭请求体和身份凭据日志。
+
+自定义网关实现 `SmsSenderFactory` 与 `SmsSender`，通过 Java `META-INF/services/io.github.gengdapeng.keycloakcn.SmsSenderFactory` 注册，将 JAR 与 SPI 一并部署。工厂可按上述优先级读取配置。
+
+### 本人自助换绑
+
+接口前缀为 `/realms/{realm}/cn-own-phone`。为调用客户端设置 Audience Mapper，使访问令牌 `aud` 包含 `cn-own-phone`。Realm 属性 `cn_own_phone_clients` 填允许的客户端 ID，用逗号分隔。`cn_own_phone_audience` 可修改默认受众。环境变量对应 `KC_CN_OWN_PHONE_CLIENTS` 与 `KC_CN_OWN_PHONE_AUDIENCE`。
+
+三个接口均使用当前用户的 Bearer Access Token 和 JSON 请求体，`phone` 为目标手机号。
+
+| POST 路径 | 请求字段 | 成功响应 |
+| --- | --- | --- |
+| `/captcha` | `phone` | 200 `{challengeId,image,expiresIn}`，`image` 为 PNG data URL |
+| `/send` | `phone,challengeId,captcha` | 200 `{requestId,expiresIn}` |
+| `/confirm` | `phone,requestId,code` | 204，更新号码及验证标志 |
+
+令牌无效或受众错误返回 401。客户端不在白名单，或证明无效、跨用户、目标号码不匹配、重放时返回 403。号码已占用或并发操作冲突时返回 409，发送冷却时返回 429。浏览器应用应同源访问，或由应用后端调用。
+
+换绑面向由 Keycloak 本地数据库管理的账号。发码时记录原号码和内部修订号 `cn_phone_rev`（初始为空），确认时在当前数据库事务内锁定用户行、检查两个值和目标号码的占用情况，再一起更新手机号、验证标志和修订号。请将修订号配置为只读属性（示例配置为管理员可查看，管理员和用户均不可编辑）。PostgreSQL 以事务级咨询锁协调目标号码，其他 JPA 数据库使用 Realm 行锁。号码写入要求数据库连接使用 READ COMMITTED 隔离级别。
+
+本人换回原号会产生新的修订号，之前的证明返回 409。管理员只改姓名不影响证明，管理员将号码 A 改为 B 后，基于 A 的证明也返回 409。若管理员在证明有效期内将 A 改为 B 又恢复为 A，且修订号未变，该证明仍可使用。管理端沿用上游用户更新流程。与自助确认同时发生的管理员写入，按上游和数据库的并发行为处理。
+
+## 国内身份源
+
+在 **Identity Providers** 添加对应类型。在平台登记回调地址 `https://<keycloak-host>/realms/<realm>/broker/<alias>/endpoint`，保留部署的路径前缀。使用 Keycloak First Broker Login 流程处理账号关联和本地身份核验。三个扩展在运行时固定 `trustEmail=false`。可在配置中覆盖 `authorizationUrl`、`tokenUrl`、`userInfoUrl`。
+
+| 提供方 | 类型与必填配置 | 身份键 |
+| --- | --- | --- |
+| 微信开放平台 | `wechat`，网站应用 AppID 与 AppSecret，启用网站扫码 | 默认强制 `unionid`。设置 `requireUnionId=false` 可退回应用范围的 `openid` |
+| 钉钉 | `dingtalk`，Client ID、Client Secret，启用 OAuth 与用户资料权限 | 默认 `unionId`。设置 `idClaim=openId` 可使用应用范围的 `openId` |
+| 企业微信 | `wecom`，CorpID 填 `clientId`，应用 Secret 填 `clientSecret`，另填 `agentId` | 默认 `corpId:userid`。支持成员 `open_userid`，默认拒绝外部身份 |
+| 飞书 | 原生 `oauth2`，使用 [配置模板](examples/idp/feishu-oauth2.json) 并填应用凭据 | `data.open_id` |
+
+企微 `mode=web_qr` 使用企业应用扫码，`mode=oauth2` 使用网页授权并默认请求 `snsapi_base`。按企业微信后台要求配置可信域名、应用可见范围和出口 IP。企业应用 `access_token` 按配置在进程内缓存，到期前 120 秒刷新，返回 `40014` 或 `42001` 时重取并重试一次。飞书模板使用官方 v3 Token 端点 `https://accounts.feishu.cn/oauth/v3/token`，由 Keycloak 原生 `client_secret_post` 发送表单编码请求，再从用户资料读取 `data.open_id`。 [飞书 OAuth 文档](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3)
+
+## 白标和零公网外联
+
+`GET /realms/{realm}/cn-branding/config` 提供可选的名称、副标题、系统名、Logo 和背景。未配置字段使用内置主题。 [接口契约与 URL 规则](examples/branding-api.md)
+
+默认主题资源和图形验证码从本地加载，中文使用操作系统字体。镜像设置 `LIQUIBASE_ANALYTICS_ENABLED=false`。默认 Realm 未启用短信、第三方身份源或远程品牌图片。启用这些功能后，运行流量由配置决定。E2E 从空库启动前捕获 Keycloak 命名空间内的 DNS，并记录浏览器请求，短信和身份源使用沙盒 Mock。首次构建和测试安装需要拉取各自的依赖。
+
+## 构建、测试与上游升级
+
+```sh
+docker run --rm -v "$PWD:/workspace" -v keycloak-cn-m2:/root/.m2 -w /workspace \
+  maven:3.9-eclipse-temurin-21 mvn test package
+docker build -t keycloak-cn:test .
+tests/e2e/run-e2e.sh
+```
+
+发行 SPI 使用 `SecureRandom` 生成图形码，仅提供标准 Java `CaptchaCodeGenerator` 扩展接口。E2E 启动未挂载插件的原始镜像验证随机模式，再把独立编译的测试 JAR 只读挂载到临时容器。测试 JAR 使用沙盒临时密钥，脚本退出时自动删除。
+
+E2E 使用 Docker、Node 24、Python 3 和 Playwright Chromium。macOS 优先使用已安装的 Chrome。Linux 可通过 `E2E_BROWSER_EXECUTABLE` 复用 Chrome，或由脚本将 Chromium 下载到临时目录。沙盒在退出时自动清理，截图保存在 `/tmp/keycloak-cn-e2e-shots/`。
+
+1. 阅读 [Keycloak Release](https://github.com/keycloak/keycloak/releases) 与 [升级指南](https://www.keycloak.org/docs/latest/upgrading/index.html)。
+2. 同步修改父 POM 的 `keycloak.version`、Dockerfile 中的 Keycloak 镜像标签，以及根项目和两个模块引用的父版本。
+3. 备份数据库和 Realm 配置。在隔离环境完整重跑 Maven、容器和浏览器 E2E，再验证数据库升级与回滚。
+4. 推送已审查的 `v*-cn.*` 标签。发布流水线先运行与 CI 相同的完整验收。双架构镜像和 Release 附件使用本次验收上传的同一对 JAR。
+
+许可证见 [Apache-2.0](LICENSE)。

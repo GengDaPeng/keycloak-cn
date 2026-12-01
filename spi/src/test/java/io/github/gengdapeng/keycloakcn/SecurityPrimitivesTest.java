@@ -1,0 +1,299 @@
+package io.github.gengdapeng.keycloakcn;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static io.github.gengdapeng.keycloakcn.PhoneOtp.Result.*;
+
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
+import javax.imageio.ImageIO;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.keycloak.representations.userprofile.config.UPAttribute;
+import org.keycloak.representations.userprofile.config.UPAttributePermissions;
+import org.keycloak.representations.userprofile.config.UPConfig;
+
+class SecurityPrimitivesTest {
+    @Test
+    void rendersUniquePngAndStoresOnlyTheSaltedAnswer() throws Exception {
+        var cache = new TestState();
+        var captcha = new LocalCaptchaService(cache);
+        var first = captcha.create("browser", 180);
+        var second = captcha.create("browser", 180);
+        assertNotEquals(first.challengeId(), second.challengeId());
+        assertNotEquals(first.image(), second.image());
+        assertEquals(180, first.expiresIn());
+        assertTrue(first.image().startsWith("data:image/png;base64,"));
+        var data = Base64.getDecoder().decode(first.image().substring(first.image().indexOf(',') + 1));
+        BufferedImage png = ImageIO.read(new ByteArrayInputStream(data));
+        assertEquals(172, png.getWidth());
+        assertEquals(56, png.getHeight());
+        var recorded = cache.get(LocalCaptchaService.key("browser", first.challengeId()));
+        assertEquals(Set.of("hash", "until"), recorded.keySet());
+        assertTrue(recorded.get("hash").matches("[0-9a-f]{64}"));
+    }
+
+    @Test
+    void captchaEnforcesScopeSingleUseAndExpiration() {
+        var cache = new TestState();
+        var time = new TestState.Time();
+        var captcha = new LocalCaptchaService(cache, time);
+        var challenge = captcha.create("subject-one", 45);
+        seedCaptcha(cache, challenge, time, "ACDE2");
+        assertFalse(captcha.consume("subject-two", challenge.challengeId(), "ACDE2"));
+        assertTrue(captcha.consume("subject-one", challenge.challengeId(), "acde2"));
+        assertFalse(captcha.consume("subject-one", challenge.challengeId(), "ACDE2"));
+        seedCaptcha(cache, challenge, time, "ACDE2");
+        assertFalse(captcha.consume("subject-one", challenge.challengeId(), "ACDE3"));
+        assertFalse(captcha.consume("subject-one", challenge.challengeId(), "ACDE2"));
+        seedCaptcha(cache, challenge, time, "ACDE2");
+        time.advance(45);
+        assertFalse(captcha.consume("subject-one", challenge.challengeId(), "ACDE2"));
+    }
+
+    @Test
+    void repeatedRenderingDefeatsFixedPositionInkTemplates() throws Exception {
+        // Compare foreground silhouettes of the SAME answer, ignoring background color and noise.
+        var masks = new java.util.ArrayList<java.util.BitSet>();
+        for (int i = 0; i < 16; i++) {
+            String data = LocalCaptchaService.render("A3R7Y").split(",", 2)[1];
+            var png = ImageIO.read(new ByteArrayInputStream(Base64.getDecoder().decode(data)));
+            var mask = new java.util.BitSet();
+            for (int y = 0; y < png.getHeight(); y++) {
+                for (int x = 0; x < png.getWidth(); x++) {
+                    if (((png.getRGB(x, y) >> 16) & 255) < 100) mask.set(y * png.getWidth() + x);
+                }
+            }
+            assertTrue(mask.cardinality() > 700, "Glyphs must remain visible");
+            masks.add(mask);
+        }
+        double meanOverlap = masks.stream().skip(1).mapToDouble(mask -> {
+            var common = (java.util.BitSet) mask.clone();
+            common.and(masks.getFirst());
+            var union = (java.util.BitSet) mask.clone();
+            union.or(masks.getFirst());
+            return (double) common.cardinality() / union.cardinality();
+        }).average().orElseThrow();
+        assertTrue(meanOverlap < .65, "A fixed ink template still matches repeated renderings");
+    }
+
+    @Test
+    void sourceQuotaSlidesIndependentlyForEachRealmAndAddress() {
+        var clock = new TestState.Time();
+        var otp = new PhoneOtp(new TestState(clock), clock);
+        assertTrue(otp.reserveSource("a", "source1", 2, 10));
+        clock.advance(6);
+        assertTrue(otp.reserveSource("a", "source1", 2, 10));
+        assertFalse(otp.reserveSource("a", "source1", 2, 10));
+        assertTrue(otp.reserveSource("a", "source2", 2, 10));
+        assertTrue(otp.reserveSource("b", "source1", 2, 10));
+        clock.advance(4);
+        assertTrue(otp.reserveSource("a", "source1", 2, 10));
+        assertFalse(otp.reserveSource("a", "source1", 2, 10));
+        clock.advance(6);
+        assertTrue(otp.reserveSource("a", "source1", 2, 10));
+        assertFalse(otp.reserveSource("a", null, 2, 10));
+    }
+
+    @Test
+    void concurrentSourceReservationsCannotExceedTheLimit() throws Exception {
+        var otp = new PhoneOtp(new TestState());
+        try (var threads = Executors.newFixedThreadPool(16)) {
+            var requests = IntStream.range(0, 80).<java.util.concurrent.Callable<Boolean>>mapToObj(i ->
+                    () -> otp.reserveSource("realm", "source", 10, 600)).toList();
+            int accepted = 0;
+            for (var outcome : threads.invokeAll(requests)) if (outcome.get()) accepted++;
+            assertEquals(10, accepted);
+        }
+    }
+
+    @Test
+    void existingAccountsRequireEnabledAndExactlyOneTrueVerificationFlag() {
+        for (var flags : List.of(List.of("false"), List.<String>of(), List.of("true", "false"), List.of("TRUE"))) {
+            var account = account(true, flags);
+            assertFalse(PhoneAccounts.verified(account));
+            assertEquals("unverified", PhoneAccounts.deliveryDenial(List.of(account), true));
+        }
+        var verified = account(true, List.of("true"));
+        assertNull(PhoneAccounts.deliveryDenial(List.of(verified), false));
+        assertEquals("disabled", PhoneAccounts.deliveryDenial(List.of(account(false, List.of("true"))), true));
+        assertEquals("ambiguous", PhoneAccounts.deliveryDenial(List.of(verified, verified), true));
+        assertEquals("unregistered", PhoneAccounts.deliveryDenial(List.of(), false));
+        assertNull(PhoneAccounts.deliveryDenial(List.of(), true));
+    }
+
+    private static org.keycloak.models.UserModel account(boolean enabled, List<String> verification) {
+        var type = org.keycloak.models.UserModel.class;
+        return (org.keycloak.models.UserModel) java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),
+                new Class<?>[]{type}, (proxy, method, args) -> switch (method.getName()) {
+                    case "isEnabled" -> enabled;
+                    case "getAttributeStream" -> verification.stream();
+                    default -> throw new AssertionError(method);
+                });
+    }
+
+    @Test
+    void executionSecretsAreMarkedAndNeverReadFromRealmAttributes() {
+        var factory = new PhoneOtpAuthenticator();
+        var variables = Map.of("accessKeySecret", "KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET",
+                "aliyunAccessKeySecret", "KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET",
+                "webhookSecret", "KC_CN_SMS_WEBHOOK_SECRET");
+        var alternateSpelling = new CnSettings("sms", Map.of(), key -> "realm-plaintext", key -> null);
+        for (String key : List.of("access_key_secret", "aliyun_access_key_secret", "webhook_secret")) {
+            assertNull(alternateSpelling.get(key, null));
+        }
+        assertEquals("realm-plaintext", alternateSpelling.get("accessKeyId", null));
+        variables.forEach((name, variable) -> {
+            assertTrue(factory.getConfigProperties().stream().anyMatch(p -> p.getName().equals(name) && p.isSecret()));
+            java.util.function.Function<String, String> forbidden = key -> { throw new AssertionError(key); };
+            var envOnly = new CnSettings("sms", Map.of(), forbidden, Map.of(variable, "from-env")::get);
+            assertEquals("from-env", envOnly.required(name));
+            var execution = new CnSettings("sms", Map.of(name, "from-execution"), forbidden, forbidden);
+            assertEquals("from-execution", execution.required(name));
+            assertNull(new CnSettings("sms", Map.of(), forbidden, key -> null).get(name, null));
+        });
+    }
+
+    private static void seedCaptcha(TestState state, LocalCaptchaService.Challenge challenge, TestState.Time time, String answer) {
+        state.put(LocalCaptchaService.key("subject-one", challenge.challengeId()), 45,
+                Map.of("hash", LocalCaptchaService.digest(challenge.challengeId(), answer),
+                        "until", Long.toString(time.instant().getEpochSecond() + 45)));
+    }
+
+    @Test
+    void oneConcurrentSubmissionConsumesCaptcha() throws Exception {
+        var cache = new TestState();
+        var time = new TestState.Time();
+        var service = new LocalCaptchaService(cache, time);
+        var challenge = service.create("subject-one", 45);
+        seedCaptcha(cache, challenge, time, "ABCDE");
+        try (var threads = Executors.newFixedThreadPool(8)) {
+            var results = threads.invokeAll(IntStream.range(0, 32)
+                    .<java.util.concurrent.Callable<Boolean>>mapToObj(i -> () ->
+                            service.consume("subject-one", challenge.challengeId(), "ABCDE")).toList());
+            int accepted = 0;
+            for (var result : results) if (result.get()) accepted++;
+            assertEquals(1, accepted);
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "12345678901", "139-0000-1001", "１３９００００１００１", "13900001001\nabc", "8613900001001"})
+    void rejectsInvalidPhoneNumbers(String value) {
+        assertNull(PhoneOtp.normalize(value));
+    }
+
+    @Test
+    void normalizesDomesticPhoneAndCreatesSixDigits() {
+        assertEquals("13900001001", PhoneOtp.normalize(" +8613900001001 "));
+        assertEquals("13900001001", PhoneOtp.normalize("13900001001"));
+        assertTrue(IntStream.range(0, 50).allMatch(i -> PhoneOtp.code().matches("[0-9]{6}")));
+    }
+
+    @Test
+    void otpBindsPhoneAndSaltThenLocksOrExpires() {
+        var cache = new TestState();
+        var clock = new TestState.Time();
+        var otp = new PhoneOtp(cache, clock);
+        String phone = "13900001001";
+        var a = otp.create("a", phone, "102039", 300, 5);
+        var b = otp.create("b", phone, "102039", 300, 5);
+        assertNotEquals(a.salt(), b.salt());
+        assertNotEquals(a.hash(), b.hash());
+        assertTrue(a.hash().matches("[0-9a-f]{64}"));
+        assertFalse(PhoneOtp.encode(a).containsValue("102039"));
+        assertEquals(a, PhoneOtp.decode(PhoneOtp.encode(a)));
+        assertEquals(INVALID, otp.verify(a, "13900001002", "102039"));
+        for (int i = 0; i < 4; i++) assertEquals(INVALID, otp.verify(a, phone, "102038"));
+        assertEquals(LOCKED, otp.verify(a, phone, "102038"));
+        assertEquals(LOCKED, otp.verify(a, phone, "102039"));
+        assertEquals(SUCCESS, otp.verify(b, phone, "102039"));
+        assertEquals(LOCKED, otp.verify(b, phone, "102039"));
+        var expiring = otp.create("c", phone, "000000", 3, 5);
+        clock.advance(3);
+        assertEquals(EXPIRED, otp.verify(expiring, phone, "000000"));
+    }
+
+    @Test
+    void resendCooldownIsSharedByNumberAndRealm() {
+        var otp = new PhoneOtp(new TestState());
+        assertTrue(otp.reserveSend("realm-a", "13900001001", 60));
+        assertFalse(otp.reserveSend("realm-a", "13900001001", 60));
+        assertTrue(otp.reserveSend("realm-b", "13900001001", 60));
+        assertTrue(otp.reserveSend("realm-a", "13900001002", 60));
+    }
+
+    @Test
+    void registrationRequiresEnabledAndExplicitConsentAndNoExistingOwner() {
+        assertFalse(PhoneAccounts.registrationAllowed(false, "", true));
+        assertFalse(PhoneAccounts.registrationAllowed(true, "", false));
+        assertFalse(PhoneAccounts.registrationAllowed(true, "existing-account", true));
+        assertTrue(PhoneAccounts.registrationAllowed(true, "", true));
+    }
+
+    @Test
+    void rejectsSelfEditablePhoneProfileConfiguration() {
+        var profile = new UPConfig();
+        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, "phone_number"));
+        profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ENABLED);
+        assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, "phone_number"));
+        var phone = new UPAttribute();
+        phone.setName("phone_number");
+        phone.setPermissions(new UPAttributePermissions(Set.of("admin", "user"), Set.of("admin")));
+        profile.setAttributes(List.of(phone));
+        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, "phone_number"));
+        phone.setPermissions(new UPAttributePermissions(Set.of("user"), Set.of("user")));
+        assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, "phone_number"));
+    }
+
+    @Test
+    void bindingRevisionMustBeReadOnlyForBothAdminAndUser() {
+        var profile = new UPConfig();
+        var name = PhoneNumberStore.REVISION;
+        profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_VIEW);
+        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
+        profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT);
+        assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, name));
+        var revision = new UPAttribute();
+        revision.setName(name);
+        profile.setAttributes(List.of(revision));
+        for (String role : List.of("admin", "user")) {
+            revision.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of(role)));
+            assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, name));
+        }
+        revision.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of()));
+        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
+    }
+
+    @Test
+    void configFallsBackFromExecutionToRealmToEnvironment() {
+        Map<String, String> env = Map.of("KC_CN_SMS_PROVIDER", "aliyun", "KC_CN_SMS_SEND_COOLDOWN_SECONDS", "9");
+        Map<String, String> realm = Map.of("cn_sms_provider", "webhook", "cn_sms_endpoint", "http://sms.test/fixture");
+        var config = new CnSettings("sms", Map.of("provider", "custom", "endpoint", ""), realm::get, env::get);
+        assertEquals("custom", config.get("provider", ""));
+        assertEquals("http://sms.test/fixture", config.get("endpoint", ""));
+        assertEquals(9, config.integer("sendCooldownSeconds", 60, 1, 600));
+        assertFalse(config.flag("allowRegistration", false));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "javascript:alert(1)", "data:image/svg+xml,hello", "//evil.test/a", "/\\evil.test", "/%2Fexternal", "/%5ca", " http://x.test", "https://user@x.test", "https:example.test", "ftp://x.test", "/a b", "\n/a"})
+    void rejectsUnsafeBrandUrls(String value) {
+        assertEquals("", BrandingResource.sanitizeUrl(value));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/assets/brand.svg", "/assets/bg.svg?v=2", "https://brand.test/logo.svg", "http://localhost:8111/a"})
+    void acceptsSafeBrandUrls(String value) {
+        assertEquals(value, BrandingResource.sanitizeUrl(value));
+    }
+}

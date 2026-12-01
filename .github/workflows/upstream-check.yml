@@ -1,0 +1,24 @@
+name: Check upstream Keycloak
+on:
+  schedule:
+    - cron: '27 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compare Keycloak release with POM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(python3 -c 'import xml.etree.ElementTree as E; print(E.parse("pom.xml").getroot().findtext("{*}properties/{*}keycloak.version"))')
+          latest=$(gh api repos/keycloak/keycloak/releases/latest --jq '.tag_name')
+          printf 'Keycloak in pom.xml: %s\nLatest stable release: %s\n' "$current" "$latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$current" != "${latest#v}" ]]; then
+            printf '::warning::Keycloak upstream released %s; this repository targets %s\n' "$latest" "$current"
+            exit 1
+          fi

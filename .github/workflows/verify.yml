@@ -1,0 +1,56 @@
+name: Verify
+on:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Maven test and package
+        run: |
+          docker run --rm -v "$PWD:/workspace" -v keycloak-cn-m2:/root/.m2 -w /workspace \
+            maven:3.9-eclipse-temurin-21 mvn -B -ntp clean test package
+          mkdir verified
+          cp spi/target/keycloak-cn-spi.jar theme/target/keycloak-cn-theme.jar verified/
+          python3 tests/e2e/verify-providers.py verified LICENSE
+      - name: Build Keycloak image
+        run: docker build --build-arg PROVIDER_SOURCE=verified --build-context verified=./verified -t keycloak-cn:test .
+      - name: Ensure system CJK fonts for browser screenshots
+        run: |
+          if [[ -z "$(fc-list :lang=zh-cn)" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          fi
+      - name: Test actual Keycloak and browser
+        run: |
+          if command -v google-chrome >/dev/null; then
+            E2E_BROWSER_EXECUTABLE="$(command -v google-chrome)"
+            export E2E_BROWSER_EXECUTABLE
+          fi
+          tests/e2e/run-e2e.sh
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: keycloak-cn-e2e
+          path: |
+            /tmp/keycloak-cn-e2e-shots/*.png
+            /tmp/keycloak-cn-e2e.*/browser.log
+            /tmp/keycloak-cn-e2e.*/production-captcha.log
+            /tmp/keycloak-cn-e2e.*/network.log
+            /tmp/keycloak-cn-e2e.*/database.log
+            /tmp/keycloak-cn-e2e.*/capture.log
+            /tmp/keycloak-cn-e2e.*/dns.pcap
+            /tmp/keycloak-cn-e2e.*/keycloak.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verified-jars
+          path: verified/*.jar
+          if-no-files-found: error

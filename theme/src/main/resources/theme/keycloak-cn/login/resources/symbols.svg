@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="mark" viewBox="0 0 24 24">
+    <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m12 2 8.5 4.8v10.4L12 22l-8.5-4.8V6.8z"/><path d="m7.5 12 3 3 6-6"/>
+    </g>
+  </symbol>
+  <symbol id="wechat" viewBox="0 0 24 24">
+    <path fill="#198751" d="M10 3C5.2 3 2 5.8 2 9.2c0 1.9 1 3.6 2.8 4.8l-.8 2.2 2.7-1.3c.9.4 1.7.5 2.6.5-.3-.6-.5-1.2-.5-1.9 0-3.4 3.1-6 7.4-6h.8C16.1 4.7 13.4 3 10 3zm-3 7a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/>
+    <path fill="#198751" d="M16.4 9c3.2 0 5.6 2 5.6 4.5 0 1.3-.6 2.4-1.7 3.2l.6 2-2-1c-.8.3-1.5.4-2.5.4-3.4 0-6-1.9-6-4.6 0-2.4 2.6-4.5 6-4.5zm-2 4.9a.8.8 0 1 0 0-1.6.8.8 0 0 0 0 1.6zm3.7 0a.8.8 0 1 0 0-1.6.8.8 0 0 0 0 1.6z"/>
+  </symbol>
+  <symbol id="dingtalk" viewBox="0 0 24 24">
+    <path fill="#2876da" d="M21.5 4.2c-3.6.2-8 .7-16.9-.8l.7 2.1 5.8 2.9-4.5-.9.8 2.1 5 2.3-3.9-.5 1.3 2.4 3.1 1.2-1.8 4.5 6.8-6h-2.4l4.9-4.7z"/>
+  </symbol>
+  <symbol id="wecom" viewBox="0 0 24 24">
+    <path fill="#2864c9" d="M12 3c-5.4 0-9 3.1-9 7.2 0 2 1.1 4 2.8 5.2L5 19l4-2c.8.2 2 .4 3 .4 5 0 9-3 9-7.2C21 6.1 17 3 12 3z"/>
+    <g fill="#fff"><circle cx="8.2" cy="10.2" r="1.15"/><circle cx="12" cy="10.2" r="1.15"/><circle cx="15.8" cy="10.2" r="1.15"/></g>
+    <path stroke="#38b7a3" stroke-width="2" stroke-linecap="round" d="M14.5 20c3.6-.5 6-2.1 7-4"/>
+  </symbol>
+  <symbol id="feishu" viewBox="0 0 24 24">
+    <path fill="#3f70ff" d="M22 3c-.7 6.4-4.8 12.3-10.6 15.5l-3.6-8.1C14.4 10.8 18 6.6 22 3z"/>
+    <path fill="#13a697" d="M11.4 18.5C8.3 20.2 5.3 21 2 21l2.7-9.4c.3-1 1.1-1.3 3.1-1.2z"/>
+  </symbol>
+  <symbol id="link" viewBox="0 0 24 24">
+    <path d="M10 13.5a4 4 0 0 0 5.7.1l4-4a4 4 0 0 0-5.7-5.7l-2 2m2 4.6a4 4 0 0 0-5.7-.1l-4 4A4 4 0 0 0 10 20l2-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+  </symbol>
+</svg>

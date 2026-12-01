@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${DEMO_DB_PASSWORD:-keycloak-local-db}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U keycloak -d keycloak"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  keycloak-cn:
+    image: keycloak-cn:local
+    build: .
+    command: ["start", "--optimized", "--import-realm"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DEMO_PORT:-8080}:8080"
+    environment:
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${DEMO_DB_PASSWORD:-keycloak-local-db}
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME: http://localhost:${DEMO_PORT:-8080}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${DEMO_ADMIN_USER:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-keycloak-local-admin}
+      # 可选短信密钥由宿主环境注入；示例 Realm 只保存常规配置。
+      KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET:
+      KC_CN_SMS_WEBHOOK_SECRET:
+      LIQUIBASE_ANALYTICS_ENABLED: "false"
+    volumes:
+      - ./examples/realm-cn-example.json:/opt/keycloak/data/import/cn-example-realm.json:ro
+volumes:
+  postgres-data:

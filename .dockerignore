@@ -1,0 +1,9 @@
+**
+!pom.xml
+!LICENSE
+!spi/pom.xml
+!spi/src
+!spi/src/**
+!theme/pom.xml
+!theme/src
+!theme/src/**

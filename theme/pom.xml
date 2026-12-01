@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>io.github.gengdapeng</groupId>
+    <artifactId>keycloak-cn</artifactId>
+    <version>26.8.2-cn.1</version>
+  </parent>
+  <artifactId>keycloak-cn-theme</artifactId>
+  <build>
+    <finalName>keycloak-cn-theme</finalName>
+    <resources>
+      <resource><directory>src/main/resources</directory></resource>
+      <resource>
+        <directory>..</directory>
+        <targetPath>META-INF</targetPath>
+        <includes><include>LICENSE</include></includes>
+      </resource>
+    </resources>
+  </build>
+</project>

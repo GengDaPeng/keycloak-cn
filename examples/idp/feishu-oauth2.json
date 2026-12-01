@@ -1,0 +1,23 @@
+{
+  "alias": "feishu",
+  "displayName": "飞书",
+  "providerId": "oauth2",
+  "enabled": true,
+  "trustEmail": false,
+  "storeToken": false,
+  "linkOnly": false,
+  "firstBrokerLoginFlowAlias": "first broker login",
+  "config": {
+    "authorizationUrl": "https://accounts.feishu.cn/open-apis/authen/v1/authorize",
+    "tokenUrl": "https://accounts.feishu.cn/oauth/v3/token",
+    "userInfoUrl": "https://open.feishu.cn/open-apis/authen/v1/user_info",
+    "clientId": "YOUR_FEISHU_APP_ID",
+    "clientSecret": "YOUR_FEISHU_APP_SECRET",
+    "clientAuthMethod": "client_secret_post",
+    "userIDClaim": "data.open_id",
+    "userNameClaim": "data.open_id",
+    "fullNameClaim": "data.name",
+    "emailClaim": "data.email",
+    "syncMode": "IMPORT"
+  }
+}
