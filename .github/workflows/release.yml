@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v6
         with:
           name: verified-jars
@@ -61,8 +63,53 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.licenses=Apache-2.0
+      - name: Generate Release Changelog
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          IMAGE: ${{ steps.artifacts.outputs.image }}
+        run: |
+          python3 - <<'PY' > dist/RELEASE_NOTES.md
+          import os, re, subprocess
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          image = os.environ["IMAGE"]
+          tags = subprocess.check_output(
+              ["git", "tag", "--merged", tag, "--sort=-creatordate", "v*-cn.*"], text=True
+          ).splitlines()
+          prev = next((t for t in tags if t != tag), None)
+          rev_range = f"{prev}..{tag}" if prev else tag
+          rows = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%H\t%h\t%s", rev_range], text=True
+          ).splitlines()
+
+          groups = {"Features": [], "Bug fixes": [], "Other changes": []}
+          for row in rows:
+              full, short, subject = row.split("\t", 2)
+              line = f"- [`{short}`](https://github.com/{repo}/commit/{full}) {subject}"
+              if re.match(r"^feat(?:\([^)]+\))?!?:", subject):
+                  groups["Features"].append(line)
+              elif re.match(r"^fix(?:\([^)]+\))?!?:", subject):
+                  groups["Bug fixes"].append(line)
+              else:
+                  groups["Other changes"].append(line)
+
+          print("## Changelog\n")
+          for title, items in groups.items():
+              if items:
+                  print(f"### {title}")
+                  print("\n".join(items))
+                  print()
+          print("### Container Image")
+          print(f"- `{image}:{tag}` (`linux/amd64`, `linux/arm64`)\n")
+          if prev:
+              print(f"**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}")
+          else:
+              print(f"**Full Changelog**: https://github.com/{repo}/commits/{tag}")
+          PY
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --verify-tag --generate-notes dist/*.jar dist/SHA256SUMS.txt
+        run: gh release create "$TAG" --verify-tag --notes-file dist/RELEASE_NOTES.md dist/*.jar dist/SHA256SUMS.txt
