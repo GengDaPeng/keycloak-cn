@@ -1,3 +1,4 @@
+import hmac
 import json
 import os
 import sys
@@ -24,15 +25,18 @@ for username, phone, temporary in [
     ("quota-a", "13900001021", False),
     ("quota-b", "13900001022", False),
     ("quota-c", "13900001023", False),
+    ("app-member", "13900001701", False),
+    ("app-inactive", "13900001702", False),
+    ("app-unverified", "13900001703", False),
     ("viewer", "13900001014", False),
     ("duplicate-one", "13900001006", False),
     ("duplicate-two", "13900001006", False),
 ]:
     realm["users"].append({
-        "username": username, "enabled": username != "inactive", "firstName": "Test", "lastName": username,
+        "username": username, "enabled": username not in {"inactive", "app-inactive"}, "firstName": "Test", "lastName": username,
         "requiredActions": ["UPDATE_PASSWORD"] if temporary else [],
         "email": f"{username}@example.test",
-        "attributes": {"phone_number": [phone], "phone_number_verified": ["false" if username == "unverified" else "true"]},
+        "attributes": {"phone_number": [phone], "phone_number_verified": ["false" if username in {"unverified", "app-unverified"} else "true"]},
         "credentials": [{"type": "password", "value": password, "temporary": temporary}],
     })
 
@@ -48,6 +52,7 @@ realm["attributes"] = {
     "cn_sms_endpoint": "http://mock:9000/mock/aliyun",
     "cn_sms_sign_name": "本地 E2E + 品牌",
     "cn_sms_template_code": "SMS_E2E",
+    "cn_app_auth_clients": "app-bff, app-bff-peer, app-no-aud",
     "cn_own_phone_clients": "cn-e2e",
     "cn_own_phone_audience": "cn-own-phone",
 }
@@ -112,5 +117,21 @@ for client, audience in [("cn-e2e", True), ("cn-e2e-forbidden", True), ("cn-e2e-
             "config": {"included.custom.audience": "cn-own-phone", "access.token.claim": "true", "id.token.claim": "false"},
         }]
     realm["clients"].append(item)
+
+# A human and the service account can both obtain the same audience from app-bff in this fixture.
+for client in ("app-bff", "app-bff-peer", "app-forbidden", "app-no-aud"):
+    item = {
+        "clientId": client, "enabled": True, "publicClient": False, "protocol": "openid-connect",
+        "clientAuthenticatorType": "client-secret", "serviceAccountsEnabled": True,
+        "secret": hmac.digest(os.environ["E2E_FIXTURE"].encode(), client.encode(), "sha256").hex(),
+        "standardFlowEnabled": False, "directAccessGrantsEnabled": client == "app-bff",
+    }
+    if client != "app-no-aud":
+        item["protocolMappers"] = [{
+            "name": "App auth audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+            "config": {"included.custom.audience": "cn-app-auth", "access.token.claim": "true", "id.token.claim": "false"},
+        }]
+    realm["clients"].append(item)
+    realm["users"].append({"username": "service-account-" + client, "enabled": True, "serviceAccountClientId": client})
 
 Path(sys.argv[1]).write_text(json.dumps(realm, ensure_ascii=False), encoding="utf-8")

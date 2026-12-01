@@ -828,6 +828,122 @@ async function assertSmsResponse(page) {
   assert.equal(await page.getByRole("tab", { name: "短信验证码" }).getAttribute("aria-selected"), "true");
 }
 
+async function verifyAppAuth() {
+  const base = origin + "/realms/cn-example/cn-app-auth/";
+  async function grant(client, human = false) {
+    const secret = createHmac("sha256", process.env.E2E_FIXTURE).update(client).digest("hex");
+    const grant = human ? { grant_type: "password", username: "app-member", password } : { grant_type: "client_credentials" };
+    return (await token(oidc, { client_id: client, client_secret: secret, ...grant })).access_token;
+  }
+  const bff = await grant("app-bff");
+  const peer = await grant("app-bff-peer");
+  async function request(path, body, expected = 200, expectedError, bearer = bff) {
+    const headers = { "Content-Type": "application/json" };
+    if (bearer) headers.Authorization = "Bearer " + bearer;
+    const response = await fetch(base + path, { method: body ? "POST" : "GET", headers, body: JSON.stringify(body) });
+    if (Array.isArray(expected)) assert.ok(expected.includes(response.status), path + " returned " + response.status);
+    else await status(response, expected, "cn-app-auth/" + path);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    if (expectedError === "token_required") assert.equal(response.headers.get("WWW-Authenticate"), "Bearer");
+    const result = await response.json();
+    if (expectedError) assert.deepEqual(result, { error: expectedError });
+    return result;
+  }
+  async function challenge(source) {
+    const { challengeId, image, expiresIn } = await request("captcha", { source });
+    assert.match(image, /^data:image\/png;base64,iVBOR/);
+    assert.equal(expiresIn, 180);
+    return { challengeId, captcha: captchaAnswer(challengeId) };
+  }
+  async function proof(phone, source, captcha) {
+    const sent = await request("send", { phone, source, ...captcha });
+    assert.deepEqual(sent, { status: "SENT", cooldownSeconds: 60, expiresIn: 300 });
+    const { code, scene } = await sms(phone);
+    assert.equal(scene, "app-login");
+    return { phone, source, code };
+  }
+  const original = (await adminGet()).attributes;
+  const eventConfig = await adminGet("/events/config");
+  try {
+    await request("status", undefined, 401, "token_required", null);
+    await request("status", undefined, 401, "token_required", await grant("app-no-aud"));
+    await request("status", undefined, 403, "client_forbidden", await grant("app-forbidden"));
+    await request("status", undefined, 403, "client_forbidden", await grant("app-bff", true));
+    assert.deepEqual(await request("status"), { available: true, registrationEnabled: false, captchaPolicy: "always" });
+    await realmSettings({ cn_app_auth_captcha_policy: "bad" });
+    await request("status", undefined, 503, "unavailable");
+    await realmSettings({ cn_app_auth_captcha_policy: "always", cn_sms_send_cooldown_seconds: "60" });
+    await request("send", { phone: "13900001701", source: "app" }, 403, "captcha_required");
+    const captcha = await challenge(" app ");
+    await request("send", { phone: "13900001701", source: "other", ...captcha }, 403, "captcha_required");
+    await request("send", { phone: "13900001701", source: "app", ...captcha }, 403, "captcha_required", peer);
+    const login = await proof("13900001701", "app", captcha);
+    await request("send", { phone: login.phone, source: "app", ...captcha }, 403, "captcha_required");
+    await request("authenticate", login, 401, "code_expired", peer);
+    await adminWrite("PUT", "/events/config", { ...eventConfig, eventsEnabled: true, enabledEventTypes: ["LOGIN", "REGISTER"] }, 204);
+    const member = (await phoneUsers(login.phone))[0];
+    const logins = await Promise.all([1, 2].map(() => request("authenticate", login, [200, 401])));
+    assert.deepEqual(logins.filter(r => r.error), [{ error: "code_expired" }]);
+    const result = logins.find(r => r.status === "AUTHENTICATED");
+    assert.deepEqual(result, { status: "AUTHENTICATED", subject: member.id, authTime: result.authTime });
+    assert.ok(Number.isInteger(result.authTime) && Math.abs(Date.now() / 1000 - result.authTime) < 10);
+    await request("authenticate", login, 401, "code_expired");
+    pass("app-auth requires allowlisted BFF service account and audience; CAPTCHA and OTP are isolated between clients; signed app-login delivery and LOGIN");
+
+    await realmSettings({ cn_app_auth_captcha_policy: "risk", cn_sms_max_sends_per_ip: "2" });
+    const quotaSource = "app-quota";
+    await proof("13900001702", quotaSource);
+    await request("send", { phone: "13900001703", source: quotaSource }, 403, "captcha_required");
+    const invalidUser = await proof("13900001703", quotaSource, await challenge(quotaSource));
+    await request("send", { phone: "13900001704", source: quotaSource, ...await challenge(quotaSource) }, 429, "rate_limited");
+    // Independent free slot for the peer, same realm-wide source limit.
+    await request("send", { phone: "13900001704", source: quotaSource }, 429, "rate_limited", peer);
+    await request("authenticate", { phone: "13900001702", code: (await sms("13900001702")).code, source: quotaSource },
+      403, "account_unavailable");
+    await request("authenticate", invalidUser, 403, "account_unavailable");
+    pass("app-auth risk quota per client/source, shared SMS source quota, inactive and unverified accounts rejected");
+
+    await realmSettings({ cn_app_auth_captcha_policy: "never" });
+    const disabled = await proof("13900001704", "disabled-registration");
+    await request("authenticate", disabled, 403, "registration_disabled");
+    await request("authenticate", disabled, 401, "code_expired");
+    await realmSettings({ cn_app_auth_allow_registration: "true" });
+    const signup = await proof("13900001705", "new-signup");
+    const ref = "AppSignup_01";
+    await request("registrations/" + ref, undefined, 404, "not_found");
+    assert.deepEqual(await request("authenticate", signup), { status: "SIGNUP_REQUIRED" });
+    assert.deepEqual(await phoneUsers(signup.phone), []);
+    const created = await request("authenticate", { ...signup, registrationRef: ref });
+    assert.equal(created.status, "AUTHENTICATED");
+    assert.ok(Number.isInteger(created.authTime));
+    const [owner] = await phoneUsers(signup.phone);
+    assert.equal(owner.id, created.subject);
+    assert.equal(owner.username, ref.toLowerCase());
+    assert.deepEqual(owner.attributes.phone_number_verified, ["true"]);
+    assert.deepEqual(await request("registrations/" + ref), { subject: created.subject });
+    await request("authenticate", { ...signup, registrationRef: ref }, 401, "code_expired");
+    const duplicate = await proof("13900001706", "duplicate-ref");
+    await request("authenticate", { ...duplicate, registrationRef: ref.toUpperCase() }, 409, "registration_ref_in_use");
+    assert.deepEqual(await phoneUsers(duplicate.phone), []);
+    const contenders = await Promise.all(["13900001707", "13900001708"].map(phone => proof(phone, "ref-race-" + phone)));
+    const race = await Promise.all(contenders.map((data, i) => request("authenticate",
+      { ...data, registrationRef: i ? "AppRace_1" : "apprace_1" }, [200, 409])));
+    assert.deepEqual(race.filter(r => r.error), [{ error: "registration_ref_in_use" }]);
+    const winner = race.findIndex(r => r.status === "AUTHENTICATED");
+    assert.ok(winner >= 0);
+    assert.deepEqual(await request("registrations/AppRace_1"), { subject: race[winner].subject });
+    assert.deepEqual(await phoneUsers(contenders[1 - winner].phone), []);
+    for (const [type, subject] of [["REGISTER", created.subject], ["LOGIN", member.id]]) {
+      const records = await adminGet("/events?type=" + type + "&user=" + subject);
+      assert.ok(records.some(e => e.clientId === "app-bff" && e.details.cn_channel === "app-auth"));
+    }
+    pass("app-auth two-step signup, subject lookup, OTP replay, duplicate username conflict and persisted LOGIN/REGISTER events");
+  } finally {
+    await adminWrite("PUT", "/events/config", eventConfig, 204);
+    await adminWrite("PUT", "", { attributes: original }, 204);
+  }
+}
+
 async function verifySandbox() {
   const protectedConfig = {
     accessKeyId: "e2e-aliyun", aliyunAccessKeySecret: process.env.E2E_ALIYUN_SECRET, accessKeySecret: randomBytes(32).toString("hex"),
@@ -1118,6 +1234,7 @@ async function verifySandbox() {
   pass("standalone CAPTCHA rejects bad answers; Enter submits verification and advances to password login");
 
   await realmSettings({ cn_sms_provider: "webhook", cn_sms_endpoint: "http://mock:9000/mock/webhook", cn_sms_allow_registration: "true" });
+  await verifyAppAuth();
   const updatePasswordPath = "/authentication/required-actions/UPDATE_PASSWORD";
   const updatePassword = await adminGet(updatePasswordPath);
   await adminWrite("PUT", updatePasswordPath, { ...updatePassword, enabled: true, defaultAction: true }, 204);

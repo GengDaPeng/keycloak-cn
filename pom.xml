@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.gengdapeng</groupId>
   <artifactId>keycloak-cn</artifactId>
-  <version>26.8.2-cn.3</version>
+  <version>26.8.2-cn.4</version>
   <packaging>pom</packaging>
   <name>Keycloak CN</name>
   <url>https://github.com/GengDaPeng/keycloak-cn</url>

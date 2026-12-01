@@ -36,7 +36,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.3`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.4`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 
@@ -89,7 +89,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 
 ### 签名 Webhook
 
-将 `provider` 设为 `webhook`，配置 `endpoint`，在执行密钥字段 `webhookSecret` 或环境变量 `KC_CN_SMS_WEBHOOK_SECRET` 中设置共享密钥。接收端收到 `POST application/json`，字段为 `requestId`、Unix 秒整数 `timestamp`、`phone`、字符串 `code`、`scene`（`login` 或 `own-phone`）及整数 `ttlSeconds`。
+将 `provider` 设为 `webhook`，配置 `endpoint`，在执行密钥字段 `webhookSecret` 或环境变量 `KC_CN_SMS_WEBHOOK_SECRET` 中设置共享密钥。接收端收到 `POST application/json`，字段为 `requestId`、Unix 秒整数 `timestamp`、`phone`、字符串 `code`、`scene`（浏览器登录 `login`、本人换绑 `own-phone`、App 原生登录 `app-login`）及整数 `ttlSeconds`。
 
 | 请求头 | 值 |
 | --- | --- |
@@ -100,6 +100,33 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 使用 UTF-8 密钥对 `timestamp + "." + requestId + "." + 原始 HTTP body` 执行 HMAC-SHA256。接收端应比对签名、校验请求时间窗口，按请求 ID 去重，并在可靠接收后返回 2xx。扩展的短信和三个自定义身份源端点默认要求 HTTPS。仅在隔离测试中显式设置 `KC_CN_ALLOW_INSECURE_HTTP=true` 才允许明文 HTTP。生产环境应关闭请求体和身份凭据日志。
 
 自定义网关实现 `SmsSenderFactory` 与 `SmsSender`，通过 Java `META-INF/services/io.github.gengdapeng.keycloakcn.SmsSenderFactory` 注册，将 JAR 与 SPI 一并部署。工厂可按上述优先级读取配置。
+
+### App 原生登录（BFF 服务端接口 `cn-app-auth`）
+
+App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密客户端，启用 **Client authentication** 和 **Service accounts roles**，添加 Audience Mapper 将 `cn-app-auth` 写入访问令牌的 `aud`，再将客户端 ID 加入下表白名单。BFF 用 `client_credentials` 获取令牌，以 `Authorization: Bearer <access_token>` 调用 `/realms/{realm}/cn-app-auth`。客户端凭据只保存在 BFF。接口验证手机号并返回 Keycloak 用户 ID（`subject`）和认证时间。BFF 负责 App 会话、协议记录以及业务要求的后续认证步骤。
+
+| Realm 属性 | 默认值 | 含义 |
+| --- | --- | --- |
+| `cn_app_auth_clients` | 空，拒绝全部 | 允许调用的机密客户端 ID，逗号分隔 |
+| `cn_app_auth_audience` | `cn-app-auth` | 服务账号访问令牌必须包含的受众 |
+| `cn_app_auth_allow_registration` | `false` | 允许凭已验证的新手机号创建用户 |
+| `cn_app_auth_captcha_policy` | `always` | `always` 每次发码都验证图形码，`risk` 允许有限免验，`never` 可直接发码。主动提交的图形码在三种策略下均须有效 |
+| `cn_app_auth_captcha_free_sends` | 1 | `risk` 下同 Realm、客户端及来源在窗口内的免验次数，范围 0–20 |
+| `cn_app_auth_captcha_window_seconds` | 3600 秒 | 免验次数各自到期的滑动窗口，范围 60–86400 秒 |
+
+各属性支持同名大写环境变量并加 `KC_` 前缀，例如 `KC_CN_APP_AUTH_CLIENTS`。短信网关、受保护的手机号属性、验证码有效期和冷却沿用 Realm 的 `cn_sms_*` 配置及对应环境变量。App 接口对 `maxSendsPerIp` 的默认值为 60 次（1–1000），对 `ipWindowSeconds` 的默认值为 3600 秒（60–86400）。BFF 应根据受信连接确定稳定的 `source`（例如来自受信代理的客户端 IP），去除首尾空白后为 1–128 个字符。发码总额度按 Realm 和来源共享，手机号冷却也在 Realm 内共享。免图形码名额在检查短信频控前占用。
+
+| 请求 | JSON 请求字段 | 成功响应 |
+| --- | --- | --- |
+| `GET /status` | — | `{available,registrationEnabled,captchaPolicy}` |
+| `POST /captcha` | `source` | `{challengeId,image,expiresIn}`，图形为 PNG data URL |
+| `POST /send` | `phone,source`，按策略附 `challengeId,captcha` | `{"status":"SENT","expiresIn":300,"cooldownSeconds":60}`，时间取实际配置 |
+| `POST /authenticate` | `phone,code,source`，正式建号时附 `registrationRef` | `{"status":"SIGNUP_REQUIRED"}` 或 `{"status":"AUTHENTICATED","subject":"…","authTime":…}`，时间为 Unix 秒 |
+| `GET /registrations/{registrationRef}` | — | `{"subject":"…"}`；用户名不存在返回 404 `not_found` |
+
+图形码绑定 Realm、客户端和来源，短信码绑定 Realm、客户端和规范化手机号。同一客户端重新发码成功后，前一码失效。已有账号通过验证后直接登录。允许注册时，BFF 先提交手机号、短信码和来源。收到 `SIGNUP_REQUIRED` 后，App 展示协议，BFF 记录同意并用同一短信码和 `registrationRef` 再次提交。预校验保留验证码至原到期时间，正式提交只可成功一次。`registrationRef` 由 BFF 分配，用作 Realm 用户名，须匹配 `^[a-zA-Z][a-zA-Z0-9._-]{7,63}$`。BFF 应保存与注册请求的关联。查询按 Keycloak 用户名查找，范围包含已有用户；处理超时重试时须核对 BFF 自己的请求记录。登录及注册成功分别生成 `LOGIN`、`REGISTER` 事件，带有 `cn_channel=app-auth`。
+
+错误响应均为 `{"error":"…"}`。400 表示 `phone_invalid`、`source_invalid` 或 `registration_ref_invalid`。401 的 `token_required` 要求有效服务令牌，`code_invalid` 和 `code_expired` 分别表示短信码不符或已过期。403 区分 `realm_unavailable`、`client_forbidden`、`captcha_required`、`account_unavailable` 和 `registration_disabled`。409 的 `phone_unavailable` 或 `registration_ref_in_use` 表示号码或用户名冲突。429 的 `rate_limited` 表示发码超限，`code_limited` 表示验证码已锁定。配置或短信网关不可用时返回 503 `unavailable`。接口响应带 `Cache-Control: no-store`。
 
 ### 本人自助换绑
 

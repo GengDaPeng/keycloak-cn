@@ -1,6 +1,7 @@
 package io.github.gengdapeng.keycloakcn;
 
 import java.util.List;
+import java.util.Objects;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
@@ -68,7 +69,7 @@ final class PhoneAccounts {
         if (store.occupiedByOther(phone, subject)) return true;
         // Locally persisted rows are authoritative. Also check external directories when configured.
         try (var providers = realm.getComponentsStream(realm.getId(), UserStorageProvider.class.getName())) {
-            return providers.findAny().isPresent() && lookup(phone).stream().anyMatch(user -> !subject.equals(user.getId()));
+            return providers.findAny().isPresent() && lookup(phone).stream().anyMatch(user -> !Objects.equals(subject, user.getId()));
         }
     }
 
@@ -77,7 +78,11 @@ final class PhoneAccounts {
     }
 
     UserModel register(String phone) {
-        UserModel user = session.users().addUser(realm, "phone-" + Crypto.randomHex(16));
+        return register(phone, "phone-" + Crypto.randomHex(16));
+    }
+
+    UserModel register(String phone, String username) {
+        UserModel user = session.users().addUser(realm, username);
         user.setEnabled(true);
         update(user, phone);
         return user;

@@ -169,7 +169,7 @@ class Mock(BaseHTTPRequestHandler):
         require(abs(int(timestamp) - datetime.now(timezone.utc).timestamp()) < 90, "webhook timestamp outside window")
         require(re.fullmatch("[a-f0-9]{32}", request_id), "invalid request id")
         require((int(timestamp), request_id) == (data["timestamp"], data["requestId"]), "header/body mismatch")
-        require(data["ttlSeconds"] == 300 and data["scene"] in {"login", "own-phone"}, "invalid webhook metadata")
+        require(data["ttlSeconds"] == 300 and data["scene"] in {"login", "own-phone", "app-login"}, "invalid webhook metadata")
         signed = f"{timestamp}.{request_id}.".encode() + body
         expected = "sha256=" + signature(WEBHOOK_SECRET, signed)
         require(hmac.compare_digest(self.headers["X-Keycloak-CN-Signature"], expected), "webhook signature mismatch")
