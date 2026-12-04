@@ -411,6 +411,66 @@ class SecurityPrimitivesTest {
     }
 
     @Test
+    void highVolumeOneSecondWindowExpiresWithinTwoSeconds() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 65, 1, 500);
+        for (int i = 0; i < 65; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("130%08d", i), "203.0.113.36", policy));
+        }
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13099999999", "203.0.113.36", policy));
+        clock.advance(2);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13099999998", "203.0.113.36", policy));
+    }
+
+    @Test
+    void lowVolumeMultiHourRollingWindowExpiresAtExactBoundary() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 1, 7200, 500);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13010000001", "203.0.113.37", policy));
+        clock.advance(7199);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13010000002", "203.0.113.37", policy));
+        clock.advance(2); // total +7201s
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13010000003", "203.0.113.37", policy));
+    }
+
+    @Test
+    void pendingRollingReservationRemainsRefundableEvenWhenShorterWindowWriterIsActive() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var rollingPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 64, 3600, 500);
+        var shortPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 10, 1, 500);
+        var hourly65 = new PhoneOtp.QuotaPolicy(1, 5, 10, 65, 3600, 500);
+
+        PhoneOtp.QuotaReservation pending = null;
+        for (int i = 0; i < 64; i++) {
+            var res = otp.reserveQuota("realm-a", String.format("131%08d", i), "203.0.113.38", rollingPolicy);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+            if (i == 0) pending = ((PhoneOtp.QuotaResult.Admitted) res).reservation();
+        }
+        // Advance 2s so a 1s-window writer runs while pending's r:<owner> is still live in the 3600s window
+        clock.advance(2);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13199990001", "203.0.113.38", shortPolicy));
+        // Now total active in 3600s is 65 (64 rolling + 1 short). Refund pending -> MUST drop to 64 and admit 1 more!
+        assertTrue(pending.release());
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13199990002", "203.0.113.38", hourly65));
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13199990003", "203.0.113.38", hourly65));
+    }
+
+    @Test
     void bucketRefundExhaustedCasSchedulesAsyncRetryAndReclaimsSlot() throws Exception {
         var clock = new TestState.Time();
         var backing = new TestState(clock);

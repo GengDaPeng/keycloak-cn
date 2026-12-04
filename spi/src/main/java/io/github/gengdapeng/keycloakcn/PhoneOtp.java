@@ -27,6 +27,7 @@ final class PhoneOtp {
     private static final int ACQUIRE_CAS_RETRIES = 64;
     private static final int RELEASE_CAS_RETRIES = 128;
     private static final int EXACT_SOURCE_LIMIT = 64;
+    private static final int SHORT_WINDOW_THRESHOLD_SECONDS = 300;
     private static final int FINE_BUCKET_SECONDS = 60;
     private static final int COARSE_BUCKET_SECONDS = 3600;
     private static final int MAX_SOURCE_WINDOW_SECONDS = 86400;
@@ -312,7 +313,7 @@ final class PhoneOtp {
         for (int attempt = 0; attempt < RELEASE_CAS_RETRIES; attempt++) {
             var current = store.get(slot.key());
             if (current == null || !current.containsKey(rollingKey)) return true;
-            var next = pruneAndCompactSource(current, now, slot.windowSeconds());
+            var next = pruneAndCompactSource(current, now);
             next.remove(rollingKey);
             if (next.isEmpty()) {
                 if (store.remove(slot.key(), current)) return true;
@@ -329,11 +330,13 @@ final class PhoneOtp {
         for (int attempt = 0; attempt < RELEASE_CAS_RETRIES; attempt++) {
             var current = store.get(slot.key());
             if (current == null) return true;
-            var next = pruneAndCompactSource(current, now, slot.windowSeconds());
-            int count = parsePositiveInt(next.get(slot.bucketKey()), 0);
+            var next = pruneAndCompactSource(current, now);
+            String targetKey = findBucketKeyForRelease(next, slot.bucketKey());
+            if (targetKey == null) return true;
+            int count = parsePositiveInt(next.get(targetKey), 0);
             if (count <= 0) return true;
-            if (count == 1) next.remove(slot.bucketKey());
-            else next.put(slot.bucketKey(), Integer.toString(count - 1));
+            if (count == 1) next.remove(targetKey);
+            else next.put(targetKey, Integer.toString(count - 1));
             if (next.isEmpty()) {
                 if (store.remove(slot.key(), current)) return true;
             } else if (store.replace(slot.key(), current, next, sourceMapTtl(next, now))) {
@@ -342,6 +345,23 @@ final class PhoneOtp {
             pauseBackoff(attempt);
         }
         return false;
+    }
+
+    private static String findBucketKeyForRelease(Map<String, String> entries, String bucketKey) {
+        if (entries.containsKey(bucketKey)) return bucketKey;
+        long start = parseBucketStart(bucketKey);
+        long end = parseBucketEnd(bucketKey);
+        if (start == Long.MIN_VALUE || end == Long.MIN_VALUE) return null;
+        long width = end - start + 1L;
+        if (width < FINE_BUCKET_SECONDS) {
+            String fine = fineBucketKey(start);
+            if (entries.containsKey(fine)) return fine;
+        }
+        if (width < COARSE_BUCKET_SECONDS) {
+            String coarse = coarseBucketKey(start);
+            if (entries.containsKey(coarse)) return coarse;
+        }
+        return null;
     }
 
     sealed interface QuotaResult permits QuotaResult.Admitted, QuotaResult.Denied {
@@ -450,7 +470,7 @@ final class PhoneOtp {
 
     private ReservedSlot acquireSourceSlot(String key, int maximum, int windowSeconds, String ownerId) {
         long now = clock.instant().getEpochSecond();
-        int step = windowSeconds >= MAX_SOURCE_WINDOW_SECONDS ? COARSE_BUCKET_SECONDS : FINE_BUCKET_SECONDS;
+        int step = sourceBucketStep(windowSeconds);
         long bStart = (now / step) * step;
         long bEnd = bStart + step - 1L;
         String bucketKey = "b:" + bStart + ":" + bEnd;
@@ -473,7 +493,7 @@ final class PhoneOtp {
                 }
                 continue;
             }
-            var next = pruneAndCompactSource(current, now, windowSeconds);
+            var next = pruneAndCompactSource(current, now);
             long myCutoff = now - windowSeconds;
             int active = 0;
             int rollingCount = 0;
@@ -505,6 +525,12 @@ final class PhoneOtp {
         return null;
     }
 
+    private static int sourceBucketStep(int windowSeconds) {
+        if (windowSeconds < SHORT_WINDOW_THRESHOLD_SECONDS) return 1;
+        if (windowSeconds < MAX_SOURCE_WINDOW_SECONDS) return FINE_BUCKET_SECONDS;
+        return COARSE_BUCKET_SECONDS;
+    }
+
     private static Map<String, String> pruneRolling(Map<String, String> source, long now) {
         var active = new HashMap<String, String>(source.size() + 1);
         source.forEach((id, exp) -> {
@@ -523,39 +549,32 @@ final class PhoneOtp {
     }
 
     /**
-     * Retains full 24h source history regardless of any caller's shorter window, while compacting aged entries
-     * into coarse 1-hour buckets so map size stays strictly O(1) (at most ~150 keys) even under sustained load or outages.
+     * Retains full 24h source history regardless of any caller's shorter window.
+     * Exact rolling entries ('r:', capped at 64) are NEVER compacted so low-volume windows retain exact 1s expiry
+     * and pending reservations are always refundable by owner key.
+     * Bucket entries ('b:') compact strictly after their enclosing bucket leaves shorter windows (1s -> 60s -> 3600s),
+     * keeping total map size strictly O(1).
      */
-    private static Map<String, String> pruneAndCompactSource(Map<String, String> source, long now, int callerWindow) {
+    private static Map<String, String> pruneAndCompactSource(Map<String, String> source, long now) {
         long dayCutoff = now - MAX_SOURCE_WINDOW_SECONDS;
+        long shortCutoff = now - SHORT_WINDOW_THRESHOLD_SECONDS;
         long hourCutoff = now - COARSE_BUCKET_SECONDS;
-        long callerCutoff = now - callerWindow;
-        var active = new HashMap<String, String>(Math.min(source.size() + 2, 160));
-        int rollingCount = 0;
-        for (String k : source.keySet()) {
-            if (k.startsWith("r:")) rollingCount++;
-        }
-        boolean compactInactiveRolling = rollingCount >= EXACT_SOURCE_LIMIT;
+        var active = new HashMap<String, String>(source.size() + 2);
         for (var entry : source.entrySet()) {
             String k = entry.getKey();
             String v = entry.getValue();
             if (k.startsWith("r:")) {
-                long sentAt = parseLong(v, Long.MIN_VALUE);
-                if (sentAt <= dayCutoff) continue;
-                if (coarseBucketEnd(sentAt) <= hourCutoff) {
-                    addBucketCount(active, coarseBucketKey(sentAt), 1);
-                } else if (compactInactiveRolling && fineBucketEnd(sentAt) <= callerCutoff) {
-                    addBucketCount(active, fineBucketKey(sentAt), 1);
-                } else {
-                    active.put(k, v);
-                }
+                if (parseLong(v, Long.MIN_VALUE) > dayCutoff) active.put(k, v);
             } else if (k.startsWith("b:")) {
                 long start = parseBucketStart(k);
                 long end = parseBucketEnd(k);
                 int count = parsePositiveInt(v, 0);
                 if (start == Long.MIN_VALUE || end <= dayCutoff || count <= 0) continue;
-                if (coarseBucketEnd(start) <= hourCutoff && (end - start + 1L) < COARSE_BUCKET_SECONDS) {
+                long width = end - start + 1L;
+                if (width < COARSE_BUCKET_SECONDS && coarseBucketEnd(start) <= hourCutoff) {
                     addBucketCount(active, coarseBucketKey(start), count);
+                } else if (width < FINE_BUCKET_SECONDS && fineBucketEnd(start) <= shortCutoff) {
+                    addBucketCount(active, fineBucketKey(start), count);
                 } else {
                     addBucketCount(active, k, count);
                 }
