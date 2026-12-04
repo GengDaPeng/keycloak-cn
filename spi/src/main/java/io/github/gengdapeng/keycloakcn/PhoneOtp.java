@@ -170,13 +170,13 @@ final class PhoneOtp {
         }
 
         static QuotaPolicy from(CnSettings sms, int defaultMaxPerIp, int defaultIpWindowSeconds) {
-            int cooldown = sms.integer("sendCooldownSeconds", 60, 1, 3600);
-            int maxHour = sms.integer("maxSendsPerPhoneHour", 5, 1, 100);
-            int maxDay = sms.integer("maxSendsPerPhoneDay", 10, 1, 200);
-            int maxIp = sms.integer("maxSendsPerIp", defaultMaxPerIp, 1, 10000);
-            int ipWindow = sms.integer("ipWindowSeconds", defaultIpWindowSeconds, 60, 86400);
-            int maxIpDay = sms.integer("maxSendsPerIpDay", Math.max(200, maxIp), 1, 50000);
-            return new QuotaPolicy(cooldown, maxHour, maxDay, maxIp, ipWindow, maxIpDay);
+            int cooldown = sms.integer("sendCooldownSeconds", 60, 1, 600);
+            int phoneHour = sms.integer("maxSendsPerPhoneHour", 5, 1, 100);
+            int phoneDay = sms.integer("maxSendsPerPhoneDay", Math.max(10, phoneHour), 1, 200);
+            int sourceWindow = sms.integer("maxSendsPerIp", defaultMaxPerIp, 1, 10000);
+            int windowSeconds = sms.integer("ipWindowSeconds", defaultIpWindowSeconds, 1, 86400);
+            int sourceDay = sms.integer("maxSendsPerIpDay", Math.max(200, sourceWindow), 1, 50000);
+            return new QuotaPolicy(cooldown, phoneHour, phoneDay, sourceWindow, windowSeconds, sourceDay);
         }
     }
 
