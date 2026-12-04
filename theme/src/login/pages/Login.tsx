@@ -31,7 +31,10 @@ export default function Login({ kcContext, i18n }: Page<"login.ftl">) {
     const action = useCaptchaAction(kcContext, i18n);
     const initialTab = kcContext.cnActiveTab ?? "password";
     const [activeTab, setActiveTab] = useState<string>(initialTab);
-    const combined = kcContext.cnSmsTabEnabled === true && !usernameHidden;
+    const mismatch = kcContext.cnAccountMismatch === true;
+    const passwordDisabled = kcContext.cnPasswordDisabled === true;
+    const fixedSms = !mismatch && passwordDisabled && kcContext.cnSmsTabEnabled === true;
+    const combined = !mismatch && !passwordDisabled && kcContext.cnSmsTabEnabled === true && !usernameHidden;
     const phoneMode = kcContext.cnLoginIdentifierMode === "phone";
     const identifierLabel = phoneMode
         ? (realm.loginWithEmailAllowed ? "cnPhoneOrEmail" : "cnPhoneLabel")
@@ -167,6 +170,24 @@ export default function Login({ kcContext, i18n }: Page<"login.ftl">) {
     );
     const notice = kcContext.message && (kcContext.message.type !== "warning" || !kcContext.isAppInitiatedAction)
         ? <Notice {...kcContext.message} /> : null;
+
+    if (mismatch) {
+        return (
+            <Template kcContext={kcContext} loginAction={action.loginAction} i18n={i18n} doUseDefaultCss={false}
+                headerNode={msg("cnSignIn")} displayMessage={true}>
+                {null}
+            </Template>
+        );
+    }
+    if (fixedSms) {
+        return (
+            <Template kcContext={kcContext} loginAction={action.loginAction} i18n={i18n} doUseDefaultCss={false}
+                headerNode={null} displayMessage={false}>
+                <FormHeading title={msg("cnSignIn")} description={msg("cnFixedSmsDescription")} />
+                <PhoneOtpFields kcContext={kcContext} i18n={i18n} action={action} initialNotice={notice} />
+            </Template>
+        );
+    }
 
     const triggerStyle = "relative z-10 data-[state=active]:bg-transparent group-data-[variant=default]/tabs-list:data-[state=active]:shadow-none dark:data-[state=active]:border-transparent dark:data-[state=active]:bg-transparent";
     return (

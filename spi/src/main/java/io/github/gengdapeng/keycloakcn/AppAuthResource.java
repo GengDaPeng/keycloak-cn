@@ -120,20 +120,22 @@ public final class AppAuthResource implements RealmResourceProvider {
         String source = source(input.source());
         var cache = session.singleUseObjects();
         var sms = caller.sms();
+        PhoneOtp.QuotaReservation reservation = null;
         try {
             var accounts = accounts(caller);
             var sender = SmsSenders.create(sms);
             int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
             int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            int cooldown = sms.integer("sendCooldownSeconds", 60, 1, 600);
-            int maxSends = sms.integer("maxSendsPerIp", 60, 1, 1000);
-            int window = sms.integer("ipWindowSeconds", 3600, 60, 86400);
+            var quota = PhoneOtp.QuotaPolicy.from(sms, 60, 3600);
             if (!acceptCaptcha(caller, source, input, cache)) return failure(403, "captcha_required");
             var otp = new PhoneOtp(cache);
             String realmId = caller.realm().getId();
-            if (!otp.reserveSource(realmId, source, maxSends, window) || !otp.reserveSend(realmId, phone, cooldown)) {
-                return failure(429, "rate_limited");
+            var decision = otp.reserveQuota(realmId, phone, source, quota);
+            if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
+                return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                        "retryAfterSeconds", denied.retryAfterSeconds()));
             }
+            reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
             String id = Crypto.randomHex(16);
             String code = PhoneOtp.code();
             var state = otp.create(id, phone, code, ttl, attempts);
@@ -143,8 +145,17 @@ public final class AppAuthResource implements RealmResourceProvider {
             var previous = cache.get(key);
             if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
             cache.put(key, ttl, PhoneOtp.encode(state));
-            return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", cooldown));
-        } catch (IOException | IllegalArgumentException e) {
+            return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
+        } catch (SmsDeliveryException e) {
+            if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
+                if (reservation != null) reservation.release();
+                return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
+            }
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+        } catch (IOException e) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+        } catch (IllegalArgumentException e) {
+            if (reservation != null) reservation.release();
             return failure(503, "unavailable");
         }
     }

@@ -43,7 +43,7 @@ public final class AliyunSmsSender implements SmsSender {
         });
         request.header("Authorization", authorization("POST", uri, headers, hash, accessKeyId, secret));
         if (!"OK".equals(HttpTransport.json(request.build()).path("Code").textValue())) {
-            throw new IOException("Aliyun rejected the SMS request");
+            throw new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "Aliyun rejected the SMS request");
         }
     }
 

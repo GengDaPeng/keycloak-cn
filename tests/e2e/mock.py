@@ -18,6 +18,7 @@ ORIGIN = os.environ["E2E_ORIGIN"]
 CLIENT_SECRET = os.environ["E2E_IDP_SECRET"]
 ALIYUN_SECRET = os.environ["E2E_ALIYUN_SECRET"]
 WEBHOOK_SECRET = os.environ["E2E_WEBHOOK_SECRET"]
+CONSENT_SECRET = os.environ.get("E2E_CONSENT_SECRET", "")
 SIGNED_HEADERS = [
     "host", "x-acs-action", "x-acs-content-sha256", "x-acs-date",
     "x-acs-signature-nonce", "x-acs-version",
@@ -47,6 +48,9 @@ class State:
         self.access_tokens = {}
         self.nonces = set()
         self.variants = {}
+        self.consent_accept_status = 200
+        self.consent_linked = {}
+        self.webhook_status = {}
 
     def count(self, label):
         self.counts[label] += 1
@@ -107,17 +111,32 @@ class Mock(BaseHTTPRequestHandler):
             self.raw(200, b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900"><path fill="#24584f" d="M0 0h800v900H0z"/><circle fill="#78cfb3" cx="400" cy="450" r="190"/><path fill="#16534c" d="m290 460 110-140 110 140-110 140z"/></svg>', "image/svg+xml")
         elif path == "/mock/feishu/oauth/v3/token":
             self.token("feishu", query, body)
-        elif path in {"/mock/stats", "/mock/sms", "/mock/control"}:
+        elif path in {"/mock/stats", "/mock/sms", "/mock/control", "/mock/consent-control", "/mock/consent-linked", "/mock/webhook-mode"}:
             require(hmac.compare_digest(self.headers.get("X-E2E-Fixture", ""), FIXTURE), "fixture access")
             if path.endswith("/stats"):
                 self.reply(200, dict(STATE.counts))
             elif path.endswith("/sms"):
                 self.reply(200, STATE.sms.get(query["phone"]))
+            elif path.endswith("/consent-control"):
+                data = json.loads(body)
+                STATE.consent_accept_status = int(data.get("acceptStatus", 200))
+                self.reply(200, {})
+            elif path.endswith("/consent-linked"):
+                self.reply(200, STATE.consent_linked.get(query["ref"]))
+            elif path.endswith("/webhook-mode"):
+                data = json.loads(body)
+                if data.get("status") is None:
+                    STATE.webhook_status.pop(data["phone"], None)
+                else:
+                    STATE.webhook_status[data["phone"]] = int(data["status"])
+                self.reply(200, {})
             else:
                 data = json.loads(body)
                 require(data["provider"] in PROVIDERS, "unknown fixture provider")
                 STATE.variants[data["provider"]] = data["variant"]
                 self.reply(200, {})
+        elif path in {"/mock/consent/policies", "/mock/consent/accept", "/mock/consent/linked"}:
+            self.consent(path, body)
         elif path == "/mock/aliyun":
             self.aliyun(raw_query, query, body)
         elif path == "/mock/webhook":
@@ -169,10 +188,14 @@ class Mock(BaseHTTPRequestHandler):
         require(abs(int(timestamp) - datetime.now(timezone.utc).timestamp()) < 90, "webhook timestamp outside window")
         require(re.fullmatch("[a-f0-9]{32}", request_id), "invalid request id")
         require((int(timestamp), request_id) == (data["timestamp"], data["requestId"]), "header/body mismatch")
-        require(data["ttlSeconds"] == 300 and data["scene"] in {"login", "own-phone", "app-login"}, "invalid webhook metadata")
+        require(data["ttlSeconds"] == 300 and data["scene"] in {"login", "own-phone", "app-login", "phone-change-old", "phone-change-new"}, "invalid webhook metadata")
         signed = f"{timestamp}.{request_id}.".encode() + body
         expected = "sha256=" + signature(WEBHOOK_SECRET, signed)
         require(hmac.compare_digest(self.headers["X-Keycloak-CN-Signature"], expected), "webhook signature mismatch")
+        forced_status = STATE.webhook_status.get(data["phone"])
+        if forced_status is not None:
+            self.reply(forced_status, {"error": "forced"})
+            return
         STATE.deliver("webhook", data["phone"], data["code"], request_id, data["scene"])
         if data["scene"] == "own-phone" and data["phone"] == "13900001041":
             SLOW_SEND.clear()
@@ -186,6 +209,38 @@ class Mock(BaseHTTPRequestHandler):
             self.deferred_ack = (204, None)
         else:
             self.reply(204, None)
+
+    def consent(self, path, body):
+        timestamp = self.headers["X-Keycloak-CN-Timestamp"]
+        request_id = self.headers["X-Keycloak-CN-Request-Id"]
+        require(abs(int(timestamp) - datetime.now(timezone.utc).timestamp()) < 90, "consent timestamp outside window")
+        require(re.fullmatch("[a-f0-9]{32}", request_id), "invalid consent request id")
+        signed = f"{timestamp}.{request_id}.".encode() + body
+        expected = "sha256=" + signature(CONSENT_SECRET, signed)
+        require(hmac.compare_digest(self.headers["X-Keycloak-CN-Signature"], expected), "consent signature mismatch")
+        if path == "/mock/consent/policies":
+            require(self.command == "GET", "policies must be GET")
+            STATE.count("consentPolicies")
+            self.reply(200, {
+                "terms": {"version": "terms-v2026", "title": "平台用户服务协议", "text": "本协议规范校内统一身份账号的使用。"},
+                "privacy": {"version": "privacy-v2026", "title": "平台隐私保护政策", "text": "仅收集完成身份认证所必需的手机号信息。"},
+            })
+        elif path == "/mock/consent/accept":
+            require(self.command == "POST", "accept must be POST")
+            STATE.count("consentAccept")
+            data = json.loads(body)
+            require(data.get("channel") == "WEB", "expected WEB consent channel")
+            require(re.fullmatch(r"reg_[a-f0-9]{32}", data["registrationRef"]), "invalid web registrationRef")
+            if STATE.consent_accept_status != 200:
+                self.reply(STATE.consent_accept_status, {"error": "unavailable"})
+                return
+            self.reply(200, {"status": "ACCEPTED", "registrationRef": data["registrationRef"]})
+        elif path == "/mock/consent/linked":
+            require(self.command == "POST", "linked must be POST")
+            STATE.count("consentLinked")
+            data = json.loads(body)
+            STATE.consent_linked[data["registrationRef"]] = data
+            self.reply(200, {"status": "LINKED"})
 
     def authorize(self, provider, query):
         require(self.command == "GET", "authorization must be GET")

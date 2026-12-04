@@ -5,6 +5,7 @@ import java.util.Objects;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.representations.userprofile.config.UPConfig;
 import org.keycloak.userprofile.UserProfileProvider;
 import org.keycloak.storage.UserStorageProvider;
@@ -48,6 +49,23 @@ final class PhoneAccounts {
 
     static boolean verified(UserModel user) {
         return user.getAttributeStream(VERIFIED).limit(2).toList().equals(List.of("true"));
+    }
+
+    static String verifiedPhone(UserModel user, String attribute) {
+        if (user == null || !verified(user)) return null;
+        var values = user.getAttributeStream(attribute).limit(2).toList();
+        if (values.size() != 1) return null;
+        return PhoneOtp.normalize(values.getFirst());
+    }
+
+    static String maskPhone(String phone) {
+        String normalized = PhoneOtp.normalize(phone);
+        if (normalized == null) return "";
+        return normalized.substring(0, 3) + "****" + normalized.substring(7);
+    }
+
+    static boolean hasPassword(UserModel user) {
+        return user != null && user.credentialManager().isConfiguredFor(PasswordCredentialModel.TYPE);
     }
 
     static String deliveryDenial(List<UserModel> matches, boolean registration) {

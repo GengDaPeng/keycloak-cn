@@ -281,11 +281,54 @@ class AppAuthResourceTest {
         config.put("cn_sms_max_sends_per_ip", "1");
         var previous = install(300);
         doThrow(new IOException()).when(sender).send(any());
-        error(() -> send(PHONE, "one", null, null), 503, "unavailable");
+        assertEquals(Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"),
+                call(() -> send(PHONE, "one", null, null), 503).getEntity());
         assertEquals(PhoneOtp.encode(previous), cache.get(KEY));
         assertEquals(PhoneOtp.Result.SUCCESS, new PhoneOtp(cache).verify(previous, PHONE, CODE, false));
-        error(() -> send(PHONE, "two", null, null), 429, "rate_limited");
-        error(() -> send("13900001801", "one", null, null), 429, "rate_limited");
+        @SuppressWarnings("unchecked")
+        var phoneLimited = (Map<String, Object>) call(() -> send(PHONE, "two", null, null), 429).getEntity();
+        assertEquals("rate_limited", phoneLimited.get("error"));
+        assertEquals("phone_cooldown", phoneLimited.get("limitScope"));
+        @SuppressWarnings("unchecked")
+        var sourceLimited = (Map<String, Object>) call(() -> send("13900001801", "one", null, null), 429).getEntity();
+        assertEquals("rate_limited", sourceLimited.get("error"));
+        assertEquals("source_window", sourceLimited.get("limitScope"));
+    }
+
+    @Test void notSentFailureReleasesQuotaWhileUnknownRetainsQuota() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_max_sends_per_ip", "1");
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "gateway rejected"))
+                .doNothing()
+                .when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "campus-nat", null, null), 503).getEntity());
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+    }
+
+    @Test void phoneHourAndDayLimitsDoNotConsumeSharedSourceSlots() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_send_cooldown_seconds", "1");
+        config.put("cn_sms_max_sends_per_phone_hour", "2");
+        config.put("cn_sms_max_sends_per_phone_day", "3");
+        config.put("cn_sms_max_sends_per_ip", "3");
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        @SuppressWarnings("unchecked")
+        var hourly = (Map<String, Object>) call(() -> send(PHONE, "campus-nat", null, null), 429).getEntity();
+        assertEquals("rate_limited", hourly.get("error"));
+        assertEquals("phone_hour", hourly.get("limitScope"));
+        // Different phone behind same campus NAT IP must still succeed!
+        call(() -> send("13900001802", "campus-nat", null, null), 200);
+        clock.advance(3601);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        @SuppressWarnings("unchecked")
+        var daily = (Map<String, Object>) call(() -> send(PHONE, "campus-nat", null, null), 429).getEntity();
+        assertEquals("rate_limited", daily.get("error"));
+        assertEquals("phone_day", daily.get("limitScope"));
     }
 
     @Test void otpFailuresAndRegistrationDisabled() {

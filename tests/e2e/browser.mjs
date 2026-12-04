@@ -81,19 +81,21 @@ const browser = await chromium.launch({
 });
 
 async function begin(options = {}) {
-  const context = await browser.newContext({
+  const context = options.existingContext || await browser.newContext({
     viewport: { width: 1440, height: 960 }, deviceScaleFactor: 2, locale: "zh-CN",
     colorScheme: "light", serviceWorkers: "block", ...options.browser,
   });
-  await context.route("**/*", async route => {
-    const url = route.request().url();
-    if (new URL(url).origin !== origin && url !== options.brandImage) {
-      externalRequests.add(url);
-      await route.abort();
-    } else {
-      await route.continue();
-    }
-  });
+  if (!options.existingContext) {
+    await context.route("**/*", async route => {
+      const url = route.request().url();
+      if (new URL(url).origin !== origin && url !== options.brandImage) {
+        externalRequests.add(url);
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+  }
   if (options.observePasskeys) await context.addInitScript(() => {
     const original = CredentialsContainer.prototype.get;
     CredentialsContainer.prototype.get = function (options) {
@@ -846,7 +848,15 @@ async function verifyAppAuth() {
     assert.equal(response.headers.get("Cache-Control"), "no-store");
     if (expectedError === "token_required") assert.equal(response.headers.get("WWW-Authenticate"), "Bearer");
     const result = await response.json();
-    if (expectedError) assert.deepEqual(result, { error: expectedError });
+    if (expectedError) {
+      if (expectedError === "rate_limited") {
+        assert.equal(result.error, "rate_limited");
+        assert.equal(typeof result.limitScope, "string");
+        assert.ok(Number.isInteger(result.retryAfterSeconds) && result.retryAfterSeconds > 0);
+      } else {
+        assert.deepEqual(result, { error: expectedError });
+      }
+    }
     return result;
   }
   async function challenge(source) {
@@ -944,10 +954,309 @@ async function verifyAppAuth() {
   }
 }
 
+async function verifyWave2AccountSecurityAndConsent() {
+  const secBase = origin + "/realms/cn-example/cn-account-security/";
+  const appBase = origin + "/realms/cn-example/cn-app-auth/";
+  async function grant(client, human = false) {
+    const secret = createHmac("sha256", process.env.E2E_FIXTURE).update(client).digest("hex");
+    const params = human ? { grant_type: "password", username: "app-member", password } : { grant_type: "client_credentials" };
+    return (await token(oidc, { client_id: client, client_secret: secret, ...params })).access_token;
+  }
+  const bff = await grant("app-bff");
+  const peer = await grant("app-bff-peer");
+  async function sec(path, body, expected = 200, bearer = bff) {
+    const headers = { "Content-Type": "application/json" };
+    if (bearer) headers.Authorization = "Bearer " + bearer;
+    const response = await fetch(secBase + path, { method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined });
+    await status(response, expected, "cn-account-security/" + path);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    return response.json();
+  }
+
+  // Register the new custom required action in this realm so kc_action=cn-phone-change-reauth:<ticket> works.
+  await adminWrite("POST", "/authentication/register-required-action", {
+    providerId: "cn-phone-change-reauth",
+    name: "CN Phone Change Fresh Password Verification",
+  }, 204);
+
+  const original = (await adminGet()).attributes;
+  try {
+    await realmSettings({
+      cn_sms_provider: "webhook",
+      cn_sms_endpoint: "http://mock:9000/mock/webhook",
+      cn_sms_allow_registration: "true",
+      cn_sms_consent_endpoint: "http://mock:9000/mock/consent",
+      cn_sms_send_cooldown_seconds: "2",
+      cn_sms_max_sends_per_ip: "50",
+      cn_app_auth_captcha_policy: "never",
+    });
+
+    // 1. Authorization & status boundary on cn-account-security
+    await sec("status", undefined, 401, null);
+    await sec("status", undefined, 401, await grant("app-no-aud"));
+    await sec("status", undefined, 403, peer);
+    await sec("status", undefined, 403, await grant("app-bff", true));
+    assert.deepEqual(await sec("status"), { available: true });
+    pass("cn-account-security enforces confidential allowlist, audience and service-account isolation");
+
+    // 2. Web SMS self-registration pre-creation external platform consent
+    const consentDecline = await begin();
+    await smsPage(consentDecline);
+    assert.equal(await consentDecline.page.locator("#confirmRegistration").count(), 0);
+    await sendSms(consentDecline.page, "13900001850");
+    const declineCode = (await sms("13900001850")).code;
+    await submitCode(consentDecline.page, declineCode);
+    await visible(consentDecline.page, "#cn-phone-consent");
+    assert.equal(await consentDecline.page.evaluate(() => window.kcContext.pageId), "cn-phone-consent.ftl");
+    assert.equal(await consentDecline.page.evaluate(() => window.kcContext.cnConsentPhoneMasked), "139****1850");
+    assert.equal((await phoneUsers("13900001850")).length, 0);
+    // Submitting unchecked stays on consent page with inline error and zero user
+    await consentDecline.page.locator("#cn-consent-accept").click();
+    await fieldError(consentDecline.page, "consentAgreed", /请先勾选同意/);
+    assert.equal((await phoneUsers("13900001850")).length, 0);
+    // Declining cancels registration with zero user
+    await consentDecline.page.locator("#cn-consent-decline").click();
+    await text(consentDecline.page, '[role="alert"]', /未同意平台协议/);
+    assert.equal((await phoneUsers("13900001850")).length, 0);
+    await consentDecline.context.close();
+
+    // /accept failure fails closed (0 user), then recovery creates user with reg_* username & sends /linked
+    await json(origin + "/mock/consent-control", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ acceptStatus: 503 }) });
+    const consentOk = await begin();
+    await smsPage(consentOk);
+    await sendSms(consentOk.page, "13900001851");
+    const okCode = (await sms("13900001851")).code;
+    await submitCode(consentOk.page, okCode);
+    await visible(consentOk.page, "#cn-phone-consent");
+    const regRef = await consentOk.page.evaluate(() => window.kcContext.cnRegistrationRef);
+    assert.match(regRef, /^reg_[0-9a-f]{32}$/);
+    await consentOk.page.getByRole("checkbox").check();
+    await consentOk.page.locator("#cn-consent-accept").click();
+    await text(consentOk.page, '[role="alert"]', /未创建任何账号/);
+    assert.equal((await phoneUsers("13900001851")).length, 0);
+
+    await json(origin + "/mock/consent-control", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ acceptStatus: 200 }) });
+    await consentOk.page.getByRole("checkbox").check();
+    await consentOk.page.locator("#cn-consent-accept").click();
+    await completeProfile(consentOk.page, "web-consent-user");
+    const consented = await exchange(consentOk);
+    await consentOk.context.close();
+    const [createdWebUser] = await phoneUsers("13900001851");
+    assert.equal(createdWebUser.id, consented.claims.sub);
+    assert.equal(createdWebUser.username, regRef);
+    assert.deepEqual(createdWebUser.attributes.phone_number_verified, ["true"]);
+    assert.deepEqual(await sec("registrations/" + regRef), { subject: createdWebUser.id });
+    const linked = await waitFor(
+      () => json(origin + "/mock/consent-linked?ref=" + encodeURIComponent(regRef), { headers: fixtureHeaders }),
+      data => data && data.subject === createdWebUser.id,
+      "post-commit /consent/linked delivery",
+    );
+    assert.equal(linked.channel, "WEB");
+    assert.equal(linked.phone, "13900001851");
+
+    // Existing user skips consent page completely even while external consent is enabled
+    const existingSms = await begin();
+    await smsPage(existingSms);
+    await sendSms(existingSms.page, "13900001891");
+    await submitCode(existingSms.page, (await sms("13900001891")).code);
+    const existingTokens = await exchange(existingSms);
+    assert.equal(existingTokens.claims.preferred_username, "sec-existing");
+    await existingSms.context.close();
+    pass("Web SMS pre-creation platform consent: decline/unchecked/503 create 0 users; accept creates reg_* user, notifies /linked, and skips consent for existing users");
+
+    // 3. Private two-step SMS phone change (old/send -> old/verify -> new/send -> new/confirm)
+    const secMemberSession = await begin();
+    await accountLogin(secMemberSession.page, "sec-member");
+    const sessionBeforeChange = await exchange(secMemberSession);
+    const secMemberSub = sessionBeforeChange.claims.sub;
+
+    const op1 = "op_e2e_phone_01";
+    const loginRef = "platform-session-e2e-1";
+    await sec("phone-change/old/send", { subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1, source: "10.0.1.1" });
+    const oldSms = await sms("13900001890");
+    assert.equal(oldSms.scene, "phone-change-old");
+    const { proofToken } = await sec("phone-change/old/verify", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1, code: oldSms.code,
+    });
+    assert.match(proofToken, /^[0-9a-f]{64}$/);
+    await sec("phone-change/new/send", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1,
+      proofToken, newPhone: "13900001860", source: "10.0.1.1",
+    });
+    const newSms = await sms("13900001860");
+    assert.equal(newSms.scene, "phone-change-new");
+    // Wrong OTP and old-phone OTP must NOT change phone or burn proof
+    assert.equal((await sec("phone-change/new/confirm", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1,
+      proofToken, newPhone: "13900001860", code: oldSms.code,
+    }, 401)).error, "code_invalid");
+    assert.deepEqual((await adminGet("/users/" + secMemberSub)).attributes.phone_number, ["13900001890"]);
+    const done1 = await sec("phone-change/new/confirm", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1,
+      proofToken, newPhone: "13900001860", code: newSms.code,
+    });
+    assert.equal(done1.status, "COMPLETED");
+    assert.match(done1.phoneRev, /^[0-9a-f]{32}$/);
+    assert.deepEqual((await adminGet("/users/" + secMemberSub)).attributes.phone_number, ["13900001860"]);
+    const opReceipt = await sec("phone-change/operations/" + op1 + "?subject=" + encodeURIComponent(secMemberSub));
+    assert.equal(opReceipt.status, "COMPLETED");
+    assert.equal(opReceipt.phoneRev, done1.phoneRev);
+    // Replay rejected; existing SSO session refresh token stays valid
+    await sec("phone-change/new/confirm", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1,
+      proofToken, newPhone: "13900001860", code: newSms.code,
+    }, 403);
+    await token(oidc, { client_id: "cn-e2e", grant_type: "refresh_token", refresh_token: sessionBeforeChange.refresh_token });
+    pass("two-step SMS phone change verifies old+new OTP, isolates cross-purpose codes, persists cn_phone_rev + receipt, and preserves active SSO session");
+
+    // 4. Old-phone-unavailable fresh-password reauth fallback (Step 1B -> exchange -> Step 2)
+    const [nopassUser] = await phoneUsers("13900001888");
+    assert.equal((await sec("phone-change/password-reauth/prepare", {
+      subject: nopassUser.id, targetClientId: "cn-e2e", channel: "WEB", platformLoginRef: loginRef, operationId: "op_e2e_nopass_01",
+    }, 409)).error, "password_not_configured");
+
+    const op2 = "op_e2e_phone_02";
+    const prepReauth = await sec("phone-change/password-reauth/prepare", {
+      subject: secMemberSub, targetClientId: "cn-e2e", channel: "WEB", platformLoginRef: loginRef, operationId: op2,
+    });
+    assert.equal(prepReauth.action, "cn-phone-change-reauth:" + prepReauth.ticketId);
+    // Open inside secMemberSession (WITH active SSO cookie, even in the same second!) -> must force password-only reauth!
+    const reauthFlow = await begin({ existingContext: secMemberSession.context, action: prepReauth.action });
+    assert.equal(await reauthFlow.page.evaluate(() => window.kcContext.cnSmsTabEnabled), false);
+    assert.equal(await reauthFlow.page.locator("#cn-phone-login").count(), 0);
+    await reauthFlow.page.locator("#password").fill(password);
+    await reauthFlow.page.locator("#kc-login").click();
+    await exchange(reauthFlow);
+    await secMemberSession.context.close();
+
+    const exchanged = await sec("phone-change/password-reauth/exchange", {
+      subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: op2, ticketId: prepReauth.ticketId,
+    });
+    await sec("phone-change/password-reauth/exchange", {
+      subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: op2, ticketId: prepReauth.ticketId,
+    }, 403);
+    await sec("phone-change/new/send", {
+      subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: op2,
+      proofToken: exchanged.proofToken, newPhone: "13900001861", source: "10.0.1.2",
+    });
+    const newSms2 = await sms("13900001861");
+    const done2 = await sec("phone-change/new/confirm", {
+      subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: op2,
+      proofToken: exchanged.proofToken, newPhone: "13900001861", code: newSms2.code,
+    });
+    assert.equal(done2.status, "COMPLETED");
+    assert.deepEqual((await adminGet("/users/" + secMemberSub)).attributes.phone_number, ["13900001861"]);
+    pass("old-phone-unavailable fresh-password reauth rejects passwordless users, forces password-only reauth over SSO, exchanges once, and completes Step 2");
+
+    // 5. Subject-bound UPDATE_PASSWORD AIA: passwordless without SSO, passwordless WITH SSO (fixed-user SMS!), and cross-subject hijack blocked!
+    const prepNoPass = await sec("password-action/prepare", {
+      subject: nopassUser.id, targetClientId: "cn-e2e", channel: "APP", platformLoginRef: loginRef, operationId: "op_pwd_nopass_1",
+    });
+    assert.equal(prepNoPass.hasPassword, false);
+    assert.equal((await sec("password-action/tickets/" + prepNoPass.ticketId)).status, "PENDING");
+    const setPwdFlow = await begin({ action: prepNoPass.action });
+    assert.equal(await setPwdFlow.page.evaluate(() => window.kcContext.cnActiveTab), "sms");
+    await sendSms(setPwdFlow.page, "13900001888");
+    await submitCode(setPwdFlow.page, (await sms("13900001888")).code);
+    await visible(setPwdFlow.page, "#kc-passwd-update-form");
+    const firstSetPass = password + "-firstset";
+    await setPwdFlow.page.locator("#password-new").fill(firstSetPass);
+    await setPwdFlow.page.locator("#password-confirm").fill(firstSetPass);
+    await setPwdFlow.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
+    await exchange(setPwdFlow);
+    await setPwdFlow.context.close();
+    assert.equal((await sec("password-action/tickets/" + prepNoPass.ticketId)).status, "COMPLETED");
+    const verifyFirstPass = await begin();
+    await accountLogin(verifyFirstPass.page, "13900001888", firstSetPass);
+    assert.equal((await exchange(verifyFirstPass)).claims.sub, nopassUser.id);
+    await verifyFirstPass.context.close();
+
+    // Passwordless user WITH active SSO cookie -> fixed-user locked-phone SMS reauth (no password box!)
+    const [nopassSsoUser] = await phoneUsers("13900001889");
+    const nopassSso = await begin();
+    await smsPage(nopassSso);
+    await sendSms(nopassSso.page, "13900001889");
+    await submitCode(nopassSso.page, (await sms("13900001889")).code);
+    assert.equal((await exchange(nopassSso)).claims.sub, nopassSsoUser.id);
+    // Wait for the 2s cooldown on 13900001889 before re-sending SMS in the fixed-user reauth challenge
+    await new Promise(resolve => setTimeout(resolve, 2200));
+    const prepNoPassSso = await sec("password-action/prepare", {
+      subject: nopassSsoUser.id, targetClientId: "cn-e2e", channel: "WEB", platformLoginRef: loginRef, operationId: "op_pwd_nopass_2",
+    });
+    const fixedSmsFlow = await begin({ existingContext: nopassSso.context, action: prepNoPassSso.action });
+    assert.equal(await fixedSmsFlow.page.evaluate(() => window.kcContext.cnPasswordDisabled), true);
+    assert.equal(await fixedSmsFlow.page.evaluate(() => window.kcContext.cnFixedPhoneMasked), "139****1889");
+    assert.equal(await fixedSmsFlow.page.locator("#password").count(), 0);
+    await answerCaptcha(fixedSmsFlow.page);
+    await partialAction(fixedSmsFlow.page, fixedSmsFlow.page.getByRole("button", { name: "获取验证码", exact: true }), "send");
+    await submitCode(fixedSmsFlow.page, (await sms("13900001889")).code);
+    await visible(fixedSmsFlow.page, "#kc-passwd-update-form");
+    const ssoSetPass = password + "-ssoset";
+    await fixedSmsFlow.page.locator("#password-new").fill(ssoSetPass);
+    await fixedSmsFlow.page.locator("#password-confirm").fill(ssoSetPass);
+    await fixedSmsFlow.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
+    await exchange(fixedSmsFlow);
+    await nopassSso.context.close();
+    assert.equal((await sec("password-action/tickets/" + prepNoPassSso.ticketId)).status, "COMPLETED");
+
+    // Cross-subject anti-hijack: User B (second) SSO cookie opening User A's (sec-member) ticket is blocked!
+    const prepHijack = await sec("password-action/prepare", {
+      subject: secMemberSub, targetClientId: "cn-e2e", channel: "WEB", platformLoginRef: loginRef, operationId: "op_pwd_hijack_1",
+    });
+    const userBSso = await begin();
+    await accountLogin(userBSso.page, "second");
+    await exchange(userBSso);
+    const hijackFlow = await begin({ existingContext: userBSso.context, action: prepHijack.action });
+    await text(hijackFlow.page, '[role="alert"]', /账号不一致/);
+    assert.equal(await hijackFlow.page.locator("#kc-form-login").count(), 0);
+    assert.equal(await hijackFlow.page.locator("#kc-passwd-update-form").count(), 0);
+    await userBSso.context.close();
+    const hijackStatus = await sec("password-action/tickets/" + prepHijack.ticketId);
+    assert.equal(hijackStatus.status, "FAILED");
+    assert.equal(hijackStatus.reason, "subject_mismatch");
+    pass("subject-bound UPDATE_PASSWORD AIA supports passwordless first-set (fresh and SSO fixed-phone SMS) and blocks cross-subject SSO hijack");
+
+    // 6. 5A SMS quota delivery semantics: NOT_SENT releases quota, UNKNOWN retains quota
+    await realmSettings({ cn_sms_max_sends_per_ip: "1", cn_sms_send_cooldown_seconds: "60" });
+    await json(origin + "/mock/webhook-mode", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ phone: "13900001870", status: 400 }) });
+    const notSentRes = await fetch(appBase + "send", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + bff },
+      body: JSON.stringify({ phone: "13900001870", source: "campus-nat-e2e" }),
+    });
+    await status(notSentRes, 503, "NOT_SENT delivery");
+    assert.deepEqual(await notSentRes.json(), { error: "sms_not_sent", deliveryStatus: "NOT_SENT" });
+    await json(origin + "/mock/webhook-mode", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ phone: "13900001870", status: null }) });
+    const retryRes = await fetch(appBase + "send", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + bff },
+      body: JSON.stringify({ phone: "13900001870", source: "campus-nat-e2e" }),
+    });
+    await status(retryRes, 200, "retry after NOT_SENT succeeds because quota released");
+
+    await json(origin + "/mock/webhook-mode", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ phone: "13900001871", status: 504 }) });
+    const unknownRes = await fetch(appBase + "send", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + bff },
+      body: JSON.stringify({ phone: "13900001871", source: "campus-nat-e2e-2" }),
+    });
+    await status(unknownRes, 503, "UNKNOWN delivery");
+    assert.deepEqual(await unknownRes.json(), { error: "unavailable", deliveryStatus: "UNKNOWN" });
+    await json(origin + "/mock/webhook-mode", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ phone: "13900001871", status: null }) });
+    const keptRes = await fetch(appBase + "send", {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + bff },
+      body: JSON.stringify({ phone: "13900001871", source: "campus-nat-e2e-2" }),
+    });
+    await status(keptRes, 429, "quota retained after UNKNOWN");
+    assert.equal((await keptRes.json()).limitScope, "phone_cooldown");
+    pass("5A delivery semantics verified live: NOT_SENT releases quota; UNKNOWN retains quota");
+  } finally {
+    await json(origin + "/mock/consent-control", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ acceptStatus: 200 }) });
+    await adminWrite("PUT", "", { attributes: original }, 204);
+  }
+}
+
 async function verifySandbox() {
   const protectedConfig = {
     accessKeyId: "e2e-aliyun", aliyunAccessKeySecret: process.env.E2E_ALIYUN_SECRET, accessKeySecret: randomBytes(32).toString("hex"),
-    webhookSecret: process.env.E2E_WEBHOOK_SECRET, otpTtlSeconds: "300",
+    webhookSecret: process.env.E2E_WEBHOOK_SECRET, consentSecret: process.env.E2E_CONSENT_SECRET, otpTtlSeconds: "300",
   };
   const viewer = await token(oidc, { client_id: "admin-cli", grant_type: "password", username: "viewer", password });
   const [viewerUser] = await adminGet("/users?username=viewer&exact=true");
@@ -965,18 +1274,18 @@ async function verifySandbox() {
       "/authentication/executions/" + phoneExecution.id + "/config/" + configId]) {
       const result = await json(adminUrl + path, { headers: viewerHeaders });
       assert.equal(result.config.otpTtlSeconds, "300");
-      for (const key of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
+      for (const key of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret", "consentSecret"]) {
         assert.ok(/^\*+$/.test(result.config[key]), key + " must be redacted");
       }
     }
   }
-  pass("view-realm masks all four sensitive fields on both configuration endpoints for cn-login and cn-phone-otp");
+  pass("view-realm masks all five sensitive fields on both configuration endpoints for cn-login and cn-phone-otp");
 
   const desktop = await begin();
   const page = desktop.page;
   await visible(page, "#kc-form-login");
   const publicContext = await page.evaluate(() => JSON.stringify(window.kcContext));
-  for (const secret of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret"]) {
+  for (const secret of ["accessKeyId", "aliyunAccessKeySecret", "accessKeySecret", "webhookSecret", "consentSecret"]) {
     assert.ok(!publicContext.includes(protectedConfig[secret]), "Private SMS setting in browser context: " + secret);
   }
   const hero = await page.locator(".hero").boundingBox();
@@ -1235,6 +1544,7 @@ async function verifySandbox() {
 
   await realmSettings({ cn_sms_provider: "webhook", cn_sms_endpoint: "http://mock:9000/mock/webhook", cn_sms_allow_registration: "true" });
   await verifyAppAuth();
+  await verifyWave2AccountSecurityAndConsent();
   const updatePasswordPath = "/authentication/required-actions/UPDATE_PASSWORD";
   const updatePassword = await adminGet(updatePasswordPath);
   await adminWrite("PUT", updatePasswordPath, { ...updatePassword, enabled: true, defaultAction: true }, 204);

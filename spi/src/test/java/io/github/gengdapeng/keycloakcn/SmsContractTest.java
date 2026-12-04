@@ -87,6 +87,39 @@ class SmsContractTest {
         assertThrows(IllegalArgumentException.class, () -> HttpTransport.endpoint(URI.create("ftp://host/send"), true));
     }
 
+    @Test
+    void deliveryFailureOutcomeClassifiesNotSentVsUnknown() throws Exception {
+        try (var server = new TestHttpServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            int status = switch (path) {
+                case "/bad" -> 400;
+                case "/unavailable" -> 503;
+                case "/timeout" -> 504;
+                default -> 500;
+            };
+            TestHttpServer.json(exchange, status, "{}");
+        })) {
+            var bad = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/bad"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, bad.outcome());
+            var unavail = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/unavailable"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, unavail.outcome());
+            var timeout = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/timeout"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, timeout.outcome());
+            var err = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/err"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, err.outcome());
+        }
+        try (var server = new TestHttpServer(exchange ->
+                TestHttpServer.json(exchange, 200, "{\"Code\":\"isv.MOBILE_NUMBER_ILLEGAL\"}"))) {
+            var biz = assertThrows(SmsDeliveryException.class,
+                    () -> new AliyunSmsSender(server.uri("/"), "id", "sec", "sig", "tpl").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, biz.outcome());
+        }
+    }
+
     private static SmsSender.Message message() {
         return new SmsSender.Message("request-1", "13900001001", "003821", "login", 300);
     }

@@ -4,6 +4,8 @@ import type { I18n } from "./i18n";
 type Captcha = { readonly cnChallengeId: string; readonly cnCaptchaImage: string };
 type Sms = Captcha & {
     readonly cnPhone: string;
+    readonly cnFixedPhoneMasked?: string;
+    readonly cnExternalConsent?: boolean;
     readonly cnCooldownSeconds: number;
     readonly cnAllowRegistration: boolean;
     readonly cnConfirmRegistration: boolean;
@@ -12,11 +14,26 @@ type Methods = { auth?: { authenticationSelections?: { authExecId: string; provi
 type KcContextExtensionPerPage = {
     "login.ftl": Methods & Partial<Sms> & {
         readonly cnSmsTabEnabled?: boolean;
+        readonly cnPasswordDisabled?: boolean;
+        readonly cnAccountMismatch?: boolean;
         readonly cnActiveTab?: "password" | "sms";
         readonly cnLoginIdentifierMode?: "phone" | "all";
     };
     "cn-phone-login.ftl": Sms & Methods & { social?: Base.Login["social"] };
+    "cn-phone-consent.ftl": {
+        readonly cnConsentPhoneMasked: string;
+        readonly cnRegistrationRef: string;
+        readonly cnTermsVersion: string;
+        readonly cnTermsTitle: string;
+        readonly cnTermsText: string;
+        readonly cnPrivacyVersion: string;
+        readonly cnPrivacyTitle: string;
+        readonly cnPrivacyText: string;
+    };
     "cn-local-captcha.ftl": Captcha;
+    "login-update-password.ftl": {
+        readonly cnPasswordMode?: "set" | "update";
+    };
     "login-oid4vp.ftl": {
         crossDeviceQrCode?: string;
         crossDeviceWalletUrl?: string;

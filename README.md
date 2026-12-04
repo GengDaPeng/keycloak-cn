@@ -36,7 +36,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.4`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.5`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 
@@ -63,10 +63,15 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 | `otpTtlSeconds` | `cn_sms_otp_ttl_seconds` | 300 秒 |
 | `maxAttempts` | `cn_sms_max_attempts` | 5 次 |
 | `sendCooldownSeconds` | `cn_sms_send_cooldown_seconds` | 60 秒，Realm 内按手机号共享 |
-| `maxSendsPerIp` | `cn_sms_max_sends_per_ip` | 同一来源 IP 的滑动窗口内最多 10 次有效图形码发码请求，跨手机号累计 |
-| `ipWindowSeconds` | `cn_sms_ip_window_seconds` | 600 秒，每个请求单独计时 |
+| `maxSendsPerPhoneHour` | `cn_sms_max_sends_per_phone_hour` | 同一手机号滚动 1 小时最多 5 次（1–100） |
+| `maxSendsPerPhoneDay` | `cn_sms_max_sends_per_phone_day` | 同一手机号滚动 24 小时最多 10 次（1–200） |
+| `maxSendsPerIp` | `cn_sms_max_sends_per_ip` | 同一来源 IP 的滑动窗口内最多 10 次（私网 BFF 默认 60 次，上限 10000），跨手机号累计 |
+| `ipWindowSeconds` | `cn_sms_ip_window_seconds` | 600 秒（私网 BFF 默认 3600 秒），每个请求单独计时 |
+| `maxSendsPerIpDay` | `cn_sms_max_sends_per_ip_day` | 同一来源 IP 滚动 24 小时上限，默认不低于 200 次（上限 50000），适配校园 NAT 出口 |
 | `phoneAttribute` | `cn_sms_phone_attribute` | `phone_number` |
 | `allowRegistration` | `cn_sms_allow_registration` | `false` |
+| `consentEndpoint` | `cn_sms_consent_endpoint` | 可选，配置后 Web 短信自助注册建号前通过 HMAC-SHA256 签名请求外部平台协议留证接口（`GET /policies`、`POST /accept`、`POST /linked`） |
+| `consentSecret` | 仅执行密钥或 `KC_CN_SMS_CONSENT_SECRET` | Web 注册建号前外部协议留证接口的 HMAC-SHA256 共享密钥 |
 
 将已绑定号码存为 11 位 ASCII 数字，例如 `13900001001`，登录输入也接受 `+86`。手机号和 `phone_number_verified` 在 User Profile 中应仅允许管理员编辑。扩展会拒绝使用允许用户自行修改这两个属性的 User Profile 配置。接入外部目录或 IdP Mapper 时也应维护属性写入权限和号码唯一性。
 
@@ -127,6 +132,17 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 图形码绑定 Realm、客户端和来源，短信码绑定 Realm、客户端和规范化手机号。同一客户端重新发码成功后，前一码失效。已有账号通过验证后直接登录。允许注册时，BFF 先提交手机号、短信码和来源。收到 `SIGNUP_REQUIRED` 后，App 展示协议，BFF 记录同意并用同一短信码和 `registrationRef` 再次提交。预校验保留验证码至原到期时间，正式提交只可成功一次。`registrationRef` 由 BFF 分配，用作 Realm 用户名，须匹配 `^[a-zA-Z][a-zA-Z0-9._-]{7,63}$`。BFF 应保存与注册请求的关联。查询按 Keycloak 用户名查找，范围包含已有用户；处理超时重试时须核对 BFF 自己的请求记录。登录及注册成功分别生成 `LOGIN`、`REGISTER` 事件，带有 `cn_channel=app-auth`。
 
 错误响应均为 `{"error":"…"}`。400 表示 `phone_invalid`、`source_invalid` 或 `registration_ref_invalid`。401 的 `token_required` 要求有效服务令牌，`code_invalid` 和 `code_expired` 分别表示短信码不符或已过期。403 区分 `realm_unavailable`、`client_forbidden`、`captcha_required`、`account_unavailable` 和 `registration_disabled`。409 的 `phone_unavailable` 或 `registration_ref_in_use` 表示号码或用户名冲突。429 的 `rate_limited` 表示发码超限，`code_limited` 表示验证码已锁定。配置或短信网关不可用时返回 503 `unavailable`。接口响应带 `Cache-Control: no-store`。
+
+### 平台受控账号安全接口（`cn-account-security`）与主体绑定 AIA
+
+私网 BFF 服务账号通过 `Authorization: Bearer <access_token>`（默认受众 `cn-account-security`，白名单 `cn_account_security_clients` / `KC_CN_ACCOUNT_SECURITY_CLIENTS`，严禁公网暴露）调用 `/realms/{realm}/cn-account-security`：
+
+- **两步短信换绑**：`POST /phone-change/old/send`（只读库内原号）→ `POST /phone-change/old/verify`（签发绑定 9 项上下文的单次 proof）→ `POST /phone-change/new/send`（锁定目标新号并校验唯一/频控）→ `POST /phone-change/new/confirm`（事务内锁行、核对 `cn_phone_rev`、更新号码与单条 `UPDATE_PROFILE` 审计、提交后写入幂等结果）→ `GET /phone-change/operations/{operationId}?subject=...`。
+- **旧号不可用强密码复核兜底**：`POST /phone-change/password-reauth/prepare` 签发 `cn-phone-change-reauth:<ticketId>`（无密码账号返回 `409 password_not_configured`）→ 浏览器强制新鲜密码复核（绝不接受 SSO/短信）→ `POST /phone-change/password-reauth/exchange` 单次换取 proof 后仍须完成新号短信核验。
+- **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示和写盘前双重校验 `subject` 与新鲜认证，并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}` 查询权威状态。
+- **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`。
+
+发码网关明确未发（4xx/501/503/建连前异常/阿里云业务拒绝）返回 `503 {"error":"sms_not_sent","deliveryStatus":"NOT_SENT"}` 并释放本次预占频控配额；超时或不确定结果返回 `503 {"error":"unavailable","deliveryStatus":"UNKNOWN"}` 并保留配额。
 
 ### 本人自助换绑
 

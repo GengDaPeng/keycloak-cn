@@ -35,6 +35,9 @@ final class CnSettings {
             case "sms_webhook_secret" -> {
                 return secret(execution.get("webhookSecret"), "KC_CN_SMS_WEBHOOK_SECRET", fallback);
             }
+            case "sms_consent_secret" -> {
+                return secret(execution.get("consentSecret"), "KC_CN_SMS_CONSENT_SECRET", fallback);
+            }
         }
         String value = execution.get(name);
         if (value == null || value.isBlank()) value = realm.apply("cn_" + key);
