@@ -20,6 +20,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.keycloak.authentication.AuthenticationFlowContext;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.executors.ExecutorsProvider;
 import org.keycloak.forms.login.LoginFormsProvider;
 import org.keycloak.models.AuthenticatorConfigModel;
@@ -68,6 +69,7 @@ class WebRegistrationConsentTest {
         when(context.form()).thenReturn(form);
         when(context.getHttpRequest().getDecodedFormParameters()).thenReturn(post);
         when(session.singleUseObjects()).thenReturn(cache);
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
         when(session.users()).thenReturn(mock(UserProvider.class));
         when(realm.getId()).thenReturn("realm-1");
         when(realm.getName()).thenReturn("jwxt");

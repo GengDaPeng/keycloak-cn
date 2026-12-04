@@ -1,9 +1,7 @@
 package io.github.gengdapeng.keycloakcn;
 
 import java.io.IOException;
-import java.time.Clock;
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -21,23 +19,22 @@ final class LoginSmsDelivery {
     private static final Semaphore CAPACITY = new Semaphore(32);
 
     static void schedule(KeycloakSession session, String realmId, Map<String, String> execution,
-                         SmsSender.Message message, long expiresAt, List<PhoneOtp.ReservedSlot> quotaSlots) {
+                         SmsSender.Message message, long expiresAt, PhoneOtp.QuotaReservation reservation) {
         var executor = session.getProvider(ExecutorsProvider.class).getExecutor("cn-login-sms");
         var factory = session.getKeycloakSessionFactory();
         var config = Map.copyOf(execution);
-        var slots = quotaSlots == null ? List.<PhoneOtp.ReservedSlot>of() : List.copyOf(quotaSlots);
         session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
-            @Override protected void commitImpl() { enqueue(executor, factory, realmId, config, message, expiresAt, slots); }
-            @Override protected void rollbackImpl() { releaseDirect(factory, session, slots); }
+            @Override protected void commitImpl() { enqueue(executor, factory, realmId, config, message, expiresAt, reservation); }
+            @Override protected void rollbackImpl() { releaseDirect(factory, session, reservation); }
         });
     }
 
     private static void enqueue(Executor executor, KeycloakSessionFactory factory, String realmId,
                                 Map<String, String> config, SmsSender.Message message, long expiresAt,
-                                List<PhoneOtp.ReservedSlot> quotaSlots) {
+                                PhoneOtp.QuotaReservation reservation) {
         if (!CAPACITY.tryAcquire()) {
             LOG.warn("SMS login delivery capacity exhausted");
-            releaseDirect(factory, null, quotaSlots);
+            releaseDirect(factory, null, reservation);
             return;
         }
         try {
@@ -47,7 +44,7 @@ final class LoginSmsDelivery {
                     KeycloakModelUtils.runJobInTransaction(factory, worker -> {
                         var realm = worker.realms().getRealm(realmId);
                         if (realm == null || !realm.isEnabled() || Instant.now().getEpochSecond() >= expiresAt) {
-                            PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
+                            PhoneOtp.releaseWithRetry(factory, PhoneOtp.quotaStore(worker), reservation);
                             return;
                         }
                         worker.getContext().setRealm(realm);
@@ -58,11 +55,11 @@ final class LoginSmsDelivery {
                             if (ttl > 0) worker.singleUseObjects().putIfAbsent(receipt(message.requestId()), ttl);
                         } catch (SmsDeliveryException e) {
                             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                                PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
+                                PhoneOtp.releaseWithRetry(factory, PhoneOtp.quotaStore(worker), reservation);
                             }
                             LOG.warn("SMS login delivery rejected by gateway");
                         } catch (IllegalArgumentException e) {
-                            PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
+                            PhoneOtp.releaseWithRetry(factory, PhoneOtp.quotaStore(worker), reservation);
                             LOG.warn("SMS login delivery rejected by configuration");
                         } catch (IOException e) {
                             LOG.warn("SMS login delivery outcome unknown");
@@ -76,20 +73,22 @@ final class LoginSmsDelivery {
             });
         } catch (RejectedExecutionException e) {
             CAPACITY.release();
-            releaseDirect(factory, null, quotaSlots);
+            releaseDirect(factory, null, reservation);
             LOG.warn("SMS login delivery executor unavailable");
         }
     }
 
     private static void releaseDirect(KeycloakSessionFactory factory, KeycloakSession fallbackSession,
-                                      List<PhoneOtp.ReservedSlot> quotaSlots) {
-        if (quotaSlots.isEmpty()) return;
+                                      PhoneOtp.QuotaReservation reservation) {
+        if (reservation == null) return;
         try {
             if (factory != null) {
                 KeycloakModelUtils.runJobInTransaction(factory,
-                        worker -> PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots));
+                        worker -> PhoneOtp.releaseWithRetry(factory, PhoneOtp.quotaStore(worker), reservation));
             } else if (fallbackSession != null) {
-                PhoneOtp.releaseSlots(PhoneOtp.quotaStore(fallbackSession), Clock.systemUTC(), quotaSlots);
+                PhoneOtp.releaseWithRetry(fallbackSession, reservation);
+            } else {
+                PhoneOtp.releaseWithRetry(null, null, reservation);
             }
         } catch (RuntimeException e) {
             LOG.warn("SMS login quota release could not complete");

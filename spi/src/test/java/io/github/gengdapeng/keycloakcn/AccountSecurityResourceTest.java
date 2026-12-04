@@ -19,6 +19,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.events.EventBuilder;
 import org.keycloak.events.EventType;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakTransaction;
@@ -76,6 +77,7 @@ class AccountSecurityResourceTest {
         when(session.users()).thenReturn(mock(UserProvider.class));
         when(session.singleUseObjects()).thenReturn(cache);
         when(session.getKeycloakSessionFactory()).thenReturn(null);
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
         when(session.getContext().getRealm()).thenReturn(realm);
         when(realm.getId()).thenReturn("realm");
         when(realm.isEnabled()).thenReturn(true);

@@ -178,7 +178,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         var state = otp.create(id, phone, code, ttl, settings.integer("maxAttempts", 5, 1, 10));
         if (reason == null) {
             LoginSmsDelivery.schedule(context.getSession(), realmId, configuration(context),
-                    new SmsSender.Message(id, phone, code, "login", ttl), state.expiresAt(), reservation.slots());
+                    new SmsSender.Message(id, phone, code, "login", ttl), state.expiresAt(), reservation);
         } else {
             LOG.debugf("SMS login delivery suppressed: %s", reason);
         }

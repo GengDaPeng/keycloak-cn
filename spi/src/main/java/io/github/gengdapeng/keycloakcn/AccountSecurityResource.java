@@ -168,14 +168,14 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             sender.send(new SmsSender.Message(id, snapshot.phone(), code, "phone-change-old", ttl));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                reservation.release();
+                PhoneOtp.releaseWithRetry(session, reservation);
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            reservation.release();
+            PhoneOtp.releaseWithRetry(session, reservation);
             return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
 
@@ -385,7 +385,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             sender.send(new SmsSender.Message(id, newPhone, code, "phone-change-new", ttl));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                reservation.release();
+                PhoneOtp.releaseWithRetry(session, reservation);
                 if (boundByThisCall) {
                     long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
                     ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));
@@ -396,7 +396,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            reservation.release();
+            PhoneOtp.releaseWithRetry(session, reservation);
             if (boundByThisCall) {
                 long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
                 ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));

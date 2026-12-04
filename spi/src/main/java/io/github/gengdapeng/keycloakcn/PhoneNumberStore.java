@@ -144,12 +144,18 @@ final class PhoneNumberStore {
             }
         }
         // Backward-compatible upgrade for receipts written by pre-release 02b5add (clientId|opId|phoneRev|completedAt).
-        String[] legacy = raw.split("\\|", 4);
-        if (legacy.length == 4 && !legacy[0].isEmpty() && !legacy[1].isEmpty()) {
+        // Parse the last three separators from the right so client IDs containing '|' are preserved losslessly.
+        int sep3 = raw.lastIndexOf('|');
+        int sep2 = sep3 > 0 ? raw.lastIndexOf('|', sep3 - 1) : -1;
+        int sep1 = sep2 > 0 ? raw.lastIndexOf('|', sep2 - 1) : -1;
+        if (sep1 > 0 && sep2 > sep1 + 1 && sep3 > sep2 + 1 && sep3 + 1 < raw.length()) {
             try {
-                long completedAt = Long.parseLong(legacy[3]);
-                String migrated = Crypto.sha256(legacy[0] + "\n" + legacy[1]) + ":" + legacy[2] + ":" + completedAt;
-                return new ParsedReceipt(migrated, legacy[2], completedAt);
+                String legacyClient = raw.substring(0, sep1);
+                String legacyOp = raw.substring(sep1 + 1, sep2);
+                String legacyRev = raw.substring(sep2 + 1, sep3);
+                long completedAt = Long.parseLong(raw.substring(sep3 + 1));
+                String migrated = Crypto.sha256(legacyClient + "\n" + legacyOp) + ":" + legacyRev + ":" + completedAt;
+                return new ParsedReceipt(migrated, legacyRev, completedAt);
             } catch (NumberFormatException ignored) {}
         }
         return null;

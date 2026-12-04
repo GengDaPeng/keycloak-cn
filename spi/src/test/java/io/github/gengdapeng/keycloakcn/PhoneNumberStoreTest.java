@@ -110,7 +110,8 @@ class PhoneNumberStoreTest {
         var query = mock(TypedQuery.class, withSettings().defaultAnswer(RETURNS_SELF));
         var target = mock(UserModel.class);
         long now = Instant.now().getEpochSecond();
-        var stored = new ArrayList<String>(List.of("bff|op_legacy_01|revlegacy001|" + (now - 10)));
+        String legacyPipeClient = "bff|pipe|legacy";
+        var stored = new ArrayList<String>(List.of(legacyPipeClient + "|op_legacy_01|revlegacy001|" + (now - 10)));
 
         when(realm.getId()).thenReturn("realm-1");
         when(session.getProvider(JpaConnectionProvider.class)).thenReturn(jpa);
@@ -124,16 +125,16 @@ class PhoneNumberStoreTest {
         }).when(target).setAttribute(eq(PhoneNumberStore.OPERATION), anyList());
 
         var store = new PhoneNumberStore(session, realm, "phone_number");
-        var legacyRead = store.readOperation("sub-1", "bff", "op_legacy_01");
+        var legacyRead = store.readOperation("sub-1", legacyPipeClient, "op_legacy_01");
         assertNotNull(legacyRead);
         assertEquals("revlegacy001", legacyRead.phoneRev());
-        assertFalse(store.recordOperation(target, "sub-1", "bff", "op_legacy_01", "revnew", now));
+        assertFalse(store.recordOperation(target, "sub-1", legacyPipeClient, "op_legacy_01", "revnew", now));
 
-        assertTrue(store.recordOperation(target, "sub-1", "bff", "op_new_02", "revnew002", now));
+        assertTrue(store.recordOperation(target, "sub-1", legacyPipeClient, "op_new_02", "revnew002", now));
         assertEquals(2, stored.size());
         assertTrue(stored.stream().noneMatch(v -> v.contains("|")));
-        assertNotNull(store.readOperation("sub-1", "bff", "op_legacy_01"));
-        assertNotNull(store.readOperation("sub-1", "bff", "op_new_02"));
+        assertNotNull(store.readOperation("sub-1", legacyPipeClient, "op_legacy_01"));
+        assertNotNull(store.readOperation("sub-1", legacyPipeClient, "op_new_02"));
     }
 
     @Test

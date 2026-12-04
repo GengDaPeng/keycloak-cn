@@ -153,14 +153,14 @@ public final class AppAuthResource implements RealmResourceProvider {
             sender.send(new SmsSender.Message(id, phone, code, "app-login", ttl));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                reservation.release();
+                PhoneOtp.releaseWithRetry(session, reservation);
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            reservation.release();
+            PhoneOtp.releaseWithRetry(session, reservation);
             return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
         String key = caller.otpKey(phone);

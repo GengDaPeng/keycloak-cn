@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.common.Profile;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.executors.ExecutorsProvider;
@@ -62,6 +63,7 @@ class CnLoginAuthenticatorTest {
         when(context.getHttpRequest().getDecodedFormParameters()).thenReturn(post);
         when(session.getContext().getRealm()).thenReturn(null);
         when(session.singleUseObjects()).thenReturn(new TestState());
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
         doReturn(mock(PasswordHashProvider.class)).when(session).getProvider(PasswordHashProvider.class);
         var profile = mock(UserProfileProvider.class);
         doReturn(profile).when(session).getProvider(UserProfileProvider.class);

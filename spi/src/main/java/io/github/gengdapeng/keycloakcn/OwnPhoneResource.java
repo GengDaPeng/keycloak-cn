@@ -95,14 +95,14 @@ public final class OwnPhoneResource implements RealmResourceProvider {
             sender.send(new SmsSender.Message(id, owner.phone(), code, "own-phone", ttl));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                reservation.release();
+                PhoneOtp.releaseWithRetry(session, reservation);
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            reservation.release();
+            PhoneOtp.releaseWithRetry(session, reservation);
             return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
         var data = new HashMap<>(PhoneOtp.encode(state));

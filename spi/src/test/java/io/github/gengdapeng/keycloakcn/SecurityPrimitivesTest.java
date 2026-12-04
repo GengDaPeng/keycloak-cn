@@ -301,13 +301,32 @@ class SecurityPrimitivesTest {
         assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) denied).limitScope());
 
         // Refunding slot 0 reclaims capacity cleanly with zero holes; double refund is strictly idempotent!
-        firstRes.release();
-        PhoneOtp.releaseSlots(cache, clock, firstRes.slots());
+        assertTrue(firstRes.release());
+        assertTrue(firstRes.release());
         var reclaimed = otp.reserveQuota("realm-a", "13999999998", "203.0.113.10", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, reclaimed);
         var fullAgain = otp.reserveQuota("realm-a", "13999999997", "203.0.113.10", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, fullAgain);
         assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) fullAgain).limitScope());
+
+        // Simulate 500 gateway-outage NOT_SENT refunds on a fresh NAT IP: shared map stays strictly O(1) with 0 marker growth!
+        String outageIp = "203.0.113.11";
+        for (int i = 0; i < 500; i++) {
+            var res = otp.reserveQuota("realm-a", String.format("131%08d", i), outageIp, policy);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+            assertTrue(((PhoneOtp.QuotaResult.Admitted) res).reservation().release());
+        }
+        String swKey = "cn:otp:sw:" + Crypto.sha256("realm-a\n" + outageIp);
+        String sdKey = "cn:otp:sd:" + Crypto.sha256("realm-a\n" + outageIp);
+        assertNull(cache.get(swKey));
+        assertNull(cache.get(sdKey));
+        // Full 200 capacity remains intact after 500 refunds
+        for (int i = 0; i < 200; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("132%08d", i), outageIp, policy));
+        }
+        assertEquals(1, cache.get(swKey).size());
+        assertEquals(1, cache.get(sdKey).size());
     }
 
     @Test
@@ -363,7 +382,36 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    void bucketRefundExhaustedCasNeverWritesOrphanMarkerAndSucceedsOnRetry() {
+    void shorterWindowWriterNeverExpiresHistoryNeededByLongerPolicy() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var shortPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 5, 60, 500);
+        var longPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 1, 3600, 500);
+
+        // Short-window caller (60s) writes first
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13300000001", "203.0.113.35", shortPolicy));
+        clock.advance(10);
+        // Longer-window caller (3600s, max 1) is denied WITHOUT writing
+        var deniedAt10 = otp.reserveQuota("realm-a", "13300000002", "203.0.113.35", longPolicy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, deniedAt10);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) deniedAt10).limitScope());
+
+        // Advance past shortPolicy's 60s window (t = 120s): longPolicy MUST still see the t=0 send and deny!
+        clock.advance(110);
+        var stillDenied = otp.reserveQuota("realm-a", "13300000003", "203.0.113.35", longPolicy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, stillDenied);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) stillDenied).limitScope());
+
+        // Advance past 3600s: longPolicy now admits cleanly
+        clock.advance(3500);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13300000004", "203.0.113.35", longPolicy));
+    }
+
+    @Test
+    void bucketRefundExhaustedCasSchedulesAsyncRetryAndReclaimsSlot() throws Exception {
         var clock = new TestState.Time();
         var backing = new TestState(clock);
         var forcedReplaceFailures = new AtomicInteger(0);
@@ -387,16 +435,19 @@ class SecurityPrimitivesTest {
             assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
             if (i == 0) firstRes = ((PhoneOtp.QuotaResult.Admitted) res).reservation();
         }
-        // Force all CAS retries on first release() to fail: returns false and leaves NO refund marker!
+        // Force synchronous CAS exhaustion during releaseWithRetry -> schedules bounded async retry without losing the refund!
         forcedReplaceFailures.set(500);
-        assertFalse(firstRes.release());
-        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
-                otp.reserveQuota("realm-a", "13499999999", "203.0.113.40", policy));
-
-        // Once contention clears, retry succeeds and reclaims exactly one slot; subsequent release is a no-op!
+        assertFalse(PhoneOtp.releaseWithRetry(null, flaky, firstRes));
+        assertFalse(firstRes.isFullyReleased());
         forcedReplaceFailures.set(0);
+
+        long deadline = System.currentTimeMillis() + 3000L;
+        while (!firstRes.isFullyReleased() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertTrue(firstRes.isFullyReleased());
+        // Calling release again after async completion is a guaranteed no-op
         assertTrue(firstRes.release());
-        assertTrue(PhoneOtp.releaseSlots(flaky, clock, firstRes.slots()));
         assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
                 otp.reserveQuota("realm-a", "13499999998", "203.0.113.40", policy));
         assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
@@ -433,6 +484,11 @@ class SecurityPrimitivesTest {
         when(session.getProvider(InfinispanConnectionProvider.class)).thenReturn(infinispan);
         when(infinispan.getCache(InfinispanConnectionProvider.ACTION_TOKEN_CACHE)).thenReturn(null);
         assertThrows(IllegalStateException.class, () -> PhoneOtp.quotaStore(session));
+
+        // When getProvider(InfinispanConnectionProvider.class) itself throws (including ClassCastException), propagate immediately!
+        var throwingSession = mock(KeycloakSession.class);
+        when(throwingSession.getProvider(InfinispanConnectionProvider.class)).thenThrow(new ClassCastException("broken provider"));
+        assertThrows(ClassCastException.class, () -> PhoneOtp.quotaStore(throwingSession));
     }
 
     @Test
