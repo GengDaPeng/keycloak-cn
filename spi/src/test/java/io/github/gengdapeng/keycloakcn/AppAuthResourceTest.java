@@ -306,6 +306,17 @@ class AppAuthResourceTest {
         call(() -> send(PHONE, "campus-nat", null, null), 200);
     }
 
+    @Test void invalidEndpointUriReturnsNotSentWithoutConsumingQuota() {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_max_sends_per_ip", "1");
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "campus-nat", null, null), 503).getEntity());
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+    }
+
     @Test void phoneHourAndDayLimitsDoNotConsumeSharedSourceSlots() throws Exception {
         config.put("cn_app_auth_captcha_policy", "never");
         config.put("cn_sms_send_cooldown_seconds", "1");

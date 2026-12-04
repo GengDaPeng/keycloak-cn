@@ -102,6 +102,42 @@ class PhoneNumberStoreTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void legacyPipeFormatReceiptsSurviveUpgradeAndDeduplicate() {
+        var session = mock(KeycloakSession.class);
+        var realm = mock(RealmModel.class);
+        var jpa = mock(JpaConnectionProvider.class);
+        var em = mock(EntityManager.class);
+        var query = mock(TypedQuery.class, withSettings().defaultAnswer(RETURNS_SELF));
+        var target = mock(UserModel.class);
+        long now = Instant.now().getEpochSecond();
+        var stored = new ArrayList<String>(List.of("bff|op_legacy_01|revlegacy001|" + (now - 10)));
+
+        when(realm.getId()).thenReturn("realm-1");
+        when(session.getProvider(JpaConnectionProvider.class)).thenReturn(jpa);
+        when(jpa.getEntityManager()).thenReturn(em);
+        when(em.createQuery(anyString(), eq(String.class))).thenReturn(query);
+        when(query.getResultList()).thenAnswer(call -> List.copyOf(stored));
+        doAnswer(call -> {
+            stored.clear();
+            stored.addAll(call.getArgument(1));
+            return null;
+        }).when(target).setAttribute(eq(PhoneNumberStore.OPERATION), anyList());
+
+        var store = new PhoneNumberStore(session, realm, "phone_number");
+        var legacyRead = store.readOperation("sub-1", "bff", "op_legacy_01");
+        assertNotNull(legacyRead);
+        assertEquals("revlegacy001", legacyRead.phoneRev());
+        assertFalse(store.recordOperation(target, "sub-1", "bff", "op_legacy_01", "revnew", now));
+
+        assertTrue(store.recordOperation(target, "sub-1", "bff", "op_new_02", "revnew002", now));
+        assertEquals(2, stored.size());
+        assertTrue(stored.stream().noneMatch(v -> v.contains("|")));
+        assertNotNull(store.readOperation("sub-1", "bff", "op_legacy_01"));
+        assertNotNull(store.readOperation("sub-1", "bff", "op_new_02"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void passwordActionLockRequiresReadCommittedIsolation() {
         var session = mock(KeycloakSession.class);
         var realm = mock(RealmModel.class);

@@ -80,11 +80,15 @@ class SmsContractTest {
     @Test
     void transportRequiresHttpsUnlessExplicitlyAllowed() {
         var local = URI.create("http://localhost/sms");
-        assertThrows(IllegalArgumentException.class, () -> HttpTransport.endpoint(local, false));
+        assertThrows(HttpTransport.InvalidEndpointException.class, () -> HttpTransport.endpoint(local, false));
         assertEquals(local, HttpTransport.endpoint(local, true));
         var secure = URI.create("https://sms.example.test/send");
         assertEquals(secure, HttpTransport.endpoint(secure, false));
-        assertThrows(IllegalArgumentException.class, () -> HttpTransport.endpoint(URI.create("ftp://host/send"), true));
+        assertThrows(HttpTransport.InvalidEndpointException.class, () -> HttpTransport.endpoint(URI.create("ftp://host/send"), true));
+        assertThrows(HttpTransport.InvalidEndpointException.class,
+                () -> new WebhookSmsSender(URI.create("ftp://sms.example.test/send"), "secret"));
+        assertThrows(HttpTransport.InvalidEndpointException.class,
+                () -> new AliyunSmsSender(URI.create("https://dysmsapi.aliyuncs.com/?foo=bar"), "id", "sec", "sig", "tpl"));
     }
 
     @Test

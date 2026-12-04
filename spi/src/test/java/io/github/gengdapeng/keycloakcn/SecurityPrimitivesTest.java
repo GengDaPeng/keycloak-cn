@@ -10,15 +10,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import javax.imageio.ImageIO;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.representations.userprofile.config.UPAttribute;
 import org.keycloak.representations.userprofile.config.UPAttributePermissions;
 import org.keycloak.representations.userprofile.config.UPConfig;
+import static org.mockito.Mockito.*;
 
 class SecurityPrimitivesTest {
     @Test
@@ -303,6 +308,131 @@ class SecurityPrimitivesTest {
         var fullAgain = otp.reserveQuota("realm-a", "13999999997", "203.0.113.10", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, fullAgain);
         assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) fullAgain).limitScope());
+    }
+
+    @Test
+    void partiallyActiveDailyBucketIsRetainedUntilEntireBucketLeavesWindow() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        // 03:04:05Z -> advance 1555s to 03:30:00Z (halfway inside the 1-hour bucket [03:00:00Z..03:59:59Z])
+        clock.advance(1555);
+        var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 500, 3600, 200);
+        for (int i = 0; i < 200; i++) {
+            String phone = String.format("138%08d", i);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, otp.reserveQuota("realm-a", phone, "203.0.113.20", policy));
+        }
+        // Advance 24h + 10m (cutoff = 03:40:00Z, still inside [03:00:00Z..03:59:59Z] bucket!) -> MUST stay denied!
+        clock.advance(86400 + 600);
+        var stillDenied = otp.reserveQuota("realm-a", "13899999999", "203.0.113.20", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, stillDenied);
+        assertEquals("source_day", ((PhoneOtp.QuotaResult.Denied) stillDenied).limitScope());
+        // Advance past 03:59:59Z (cutoff = 04:00:00Z) -> bucket no longer overlaps window -> admitted!
+        clock.advance(1200);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, otp.reserveQuota("realm-a", "13899999998", "203.0.113.20", policy));
+    }
+
+    @Test
+    void rollingAndBucketSourcePoliciesShareUsageWithoutErasingEachOther() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var browserPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 60, 3600, 500);
+        var restPolicy = new PhoneOtp.QuotaPolicy(1, 5, 10, 200, 3600, 500);
+
+        for (int i = 0; i < 40; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("135%08d", i), "203.0.113.30", browserPolicy));
+        }
+        for (int i = 0; i < 20; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("136%08d", i), "203.0.113.30", restPolicy));
+        }
+        // Browser policy (max 60) must see 40 rolling + 20 bucket = 60 and deny the next request!
+        var browserDenied = otp.reserveQuota("realm-a", "13599999999", "203.0.113.30", browserPolicy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, browserDenied);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) browserDenied).limitScope());
+        // REST policy (max 200) must also see the 40 rolling entries and admit only 140 more (not 180)!
+        for (int i = 0; i < 140; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("137%08d", i), "203.0.113.30", restPolicy));
+        }
+        var restDenied = otp.reserveQuota("realm-a", "13799999999", "203.0.113.30", restPolicy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, restDenied);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) restDenied).limitScope());
+    }
+
+    @Test
+    void bucketRefundExhaustedCasNeverWritesOrphanMarkerAndSucceedsOnRetry() {
+        var clock = new TestState.Time();
+        var backing = new TestState(clock);
+        var forcedReplaceFailures = new AtomicInteger(0);
+        PhoneOtp.QuotaStore flaky = new PhoneOtp.QuotaStore() {
+            @Override public Map<String, String> get(String key) { return backing.get(key); }
+            @Override public boolean putIfAbsent(String key, Map<String, String> value, long ttlSeconds) {
+                return backing.putIfAbsent(key, value, ttlSeconds);
+            }
+            @Override public boolean replace(String key, Map<String, String> expected, Map<String, String> next, long ttlSeconds) {
+                if (forcedReplaceFailures.get() > 0 && forcedReplaceFailures.decrementAndGet() >= 0) return false;
+                return backing.replace(key, expected, next, ttlSeconds);
+            }
+            @Override public boolean remove(String key, Map<String, String> expected) { return backing.remove(key, expected); }
+            @Override public java.time.Clock clock() { return clock; }
+        };
+        var otp = new PhoneOtp(backing, flaky, clock);
+        var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 70, 3600, 500);
+        PhoneOtp.QuotaReservation firstRes = null;
+        for (int i = 0; i < 70; i++) {
+            var res = otp.reserveQuota("realm-a", String.format("134%08d", i), "203.0.113.40", policy);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+            if (i == 0) firstRes = ((PhoneOtp.QuotaResult.Admitted) res).reservation();
+        }
+        // Force all CAS retries on first release() to fail: returns false and leaves NO refund marker!
+        forcedReplaceFailures.set(500);
+        assertFalse(firstRes.release());
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13499999999", "203.0.113.40", policy));
+
+        // Once contention clears, retry succeeds and reclaims exactly one slot; subsequent release is a no-op!
+        forcedReplaceFailures.set(0);
+        assertTrue(firstRes.release());
+        assertTrue(PhoneOtp.releaseSlots(flaky, clock, firstRes.slots()));
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13499999998", "203.0.113.40", policy));
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13499999997", "203.0.113.40", policy));
+    }
+
+    @Test
+    void fallbackStoreSerializesAcrossSeparateWrappersAndInfinispanLookupFailsClosed() {
+        var clock = new TestState.Time();
+        var backing = new TestState(clock);
+        // Wrap TestState in a plain SingleUseObjectProvider (not implementing QuotaStore) to exercise SingleUseFallbackStore.
+        SingleUseObjectProvider plain = new SingleUseObjectProvider() {
+            @Override public void put(String key, long lifespanSeconds, Map<String, String> notes) { backing.put(key, lifespanSeconds, notes); }
+            @Override public Map<String, String> get(String key) { return backing.get(key); }
+            @Override public Map<String, String> remove(String key) { return backing.remove(key); }
+            @Override public boolean replace(String key, Map<String, String> notes) { return backing.replace(key, notes); }
+            @Override public boolean putIfAbsent(String key, long lifespanSeconds) { return backing.putIfAbsent(key, lifespanSeconds); }
+            @Override public boolean contains(String key) { return backing.contains(key); }
+            @Override public void close() {}
+        };
+        var otpA = new PhoneOtp(plain, clock);
+        var otpB = new PhoneOtp(plain, clock);
+        var policy = new PhoneOtp.QuotaPolicy(60, 5, 10, 1, 3600, 10);
+
+        var first = ((PhoneOtp.QuotaResult.Admitted) otpA.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy)).reservation();
+        clock.advance(3601);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, otpB.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy));
+        first.release();
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, otpB.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy));
+
+        // When InfinispanConnectionProvider is present but ACTION_TOKEN_CACHE is unavailable, fail closed (no silent fallback).
+        var session = mock(KeycloakSession.class);
+        var infinispan = mock(InfinispanConnectionProvider.class);
+        when(session.getProvider(InfinispanConnectionProvider.class)).thenReturn(infinispan);
+        when(infinispan.getCache(InfinispanConnectionProvider.ACTION_TOKEN_CACHE)).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> PhoneOtp.quotaStore(session));
     }
 
     @Test

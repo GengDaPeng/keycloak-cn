@@ -132,6 +132,8 @@ public final class AppAuthResource implements RealmResourceProvider {
             ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
             attempts = sms.integer("maxAttempts", 5, 1, 10);
             quota = PhoneOtp.QuotaPolicy.from(sms);
+        } catch (HttpTransport.InvalidEndpointException e) {
+            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }

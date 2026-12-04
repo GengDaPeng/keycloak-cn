@@ -35,6 +35,12 @@ final class HttpTransport {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    static final class InvalidEndpointException extends IllegalArgumentException {
+        InvalidEndpointException(String message) {
+            super(message);
+        }
+    }
+
     static HttpRequest.Builder request(URI uri) {
         return HttpRequest.newBuilder(endpoint(uri, Boolean.parseBoolean(System.getenv("KC_CN_ALLOW_INSECURE_HTTP"))))
                 .timeout(Duration.ofSeconds(TIMEOUT_SECONDS));
@@ -44,7 +50,7 @@ final class HttpTransport {
         if (!uri.isAbsolute() || uri.getHost() == null || uri.getUserInfo() != null
                 || uri.getFragment() != null
                 || !((allowInsecureHttp && uri.getScheme().equalsIgnoreCase("http")) || uri.getScheme().equalsIgnoreCase("https"))) {
-            throw new IllegalArgumentException("Expected a secure HTTP endpoint");
+            throw new InvalidEndpointException("Expected a secure HTTP endpoint");
         }
         return uri;
     }

@@ -17,8 +17,9 @@ import org.keycloak.models.sessions.infinispan.entities.SingleUseObjectValueEnti
 final class PhoneOtp {
     private static final Pattern PHONE = Pattern.compile("(?:\\+86)?(1[3-9][0-9]{9})");
     private static final Pattern CODE = Pattern.compile("[0-9]{6}");
-    private static final int CAS_RETRIES = 32;
+    private static final int CAS_RETRIES = 64;
     private static final int EXACT_SOURCE_LIMIT = 64;
+    private static final int MAX_SOURCE_WINDOW_SECONDS = 86400;
 
     private final SingleUseObjectProvider cache;
     private final QuotaStore quotaStore;
@@ -53,19 +54,20 @@ final class PhoneOtp {
     }
 
     static QuotaStore quotaStore(KeycloakSession session) {
-        if (session != null) {
-            try {
-                var provider = session.getProvider(InfinispanConnectionProvider.class);
-                if (provider != null) {
-                    Cache<String, SingleUseObjectValueEntity> raw = provider.getCache(InfinispanConnectionProvider.ACTION_TOKEN_CACHE);
-                    if (raw != null) return new InfinispanQuotaStore(raw);
-                }
-            } catch (RuntimeException ignored) {
-                // Fall back to test/custom SingleUseObjectProvider in unit test environments.
-            }
-            return quotaStore(session.singleUseObjects());
+        if (session == null) return null;
+        Object rawProvider;
+        try {
+            rawProvider = session.getProvider(InfinispanConnectionProvider.class);
+        } catch (ClassCastException ignored) {
+            // Unit-test RETURNS_DEEP_STUBS returns a generic Provider mock for unstubbed getProvider(Class).
+            rawProvider = null;
         }
-        return null;
+        if (rawProvider instanceof InfinispanConnectionProvider provider) {
+            Cache<String, SingleUseObjectValueEntity> raw = provider.getCache(InfinispanConnectionProvider.ACTION_TOKEN_CACHE);
+            if (raw == null) throw new IllegalStateException("Infinispan actionTokens cache unavailable");
+            return new InfinispanQuotaStore(raw);
+        }
+        return quotaStore(session.singleUseObjects());
     }
 
     private static QuotaStore quotaStore(SingleUseObjectProvider cache) {
@@ -104,32 +106,40 @@ final class PhoneOtp {
 
     private record SingleUseFallbackStore(SingleUseObjectProvider cache) implements QuotaStore {
         @Override
-        public synchronized Map<String, String> get(String key) {
-            var data = cache.get(key);
-            return data == null ? null : Map.copyOf(data);
+        public Map<String, String> get(String key) {
+            synchronized (cache) {
+                var data = cache.get(key);
+                return data == null ? null : Map.copyOf(data);
+            }
         }
 
         @Override
-        public synchronized boolean putIfAbsent(String key, Map<String, String> value, long ttlSeconds) {
-            if (cache.contains(key)) return false;
-            cache.put(key, Math.max(1L, ttlSeconds), Map.copyOf(value));
-            return true;
+        public boolean putIfAbsent(String key, Map<String, String> value, long ttlSeconds) {
+            synchronized (cache) {
+                if (cache.contains(key)) return false;
+                cache.put(key, Math.max(1L, ttlSeconds), Map.copyOf(value));
+                return true;
+            }
         }
 
         @Override
-        public synchronized boolean replace(String key, Map<String, String> expected, Map<String, String> next, long ttlSeconds) {
-            var current = cache.get(key);
-            if (current == null || !current.equals(expected)) return false;
-            cache.put(key, Math.max(1L, ttlSeconds), Map.copyOf(next));
-            return true;
+        public boolean replace(String key, Map<String, String> expected, Map<String, String> next, long ttlSeconds) {
+            synchronized (cache) {
+                var current = cache.get(key);
+                if (current == null || !current.equals(expected)) return false;
+                cache.put(key, Math.max(1L, ttlSeconds), Map.copyOf(next));
+                return true;
+            }
         }
 
         @Override
-        public synchronized boolean remove(String key, Map<String, String> expected) {
-            var current = cache.get(key);
-            if (current == null || !current.equals(expected)) return false;
-            cache.remove(key);
-            return true;
+        public boolean remove(String key, Map<String, String> expected) {
+            synchronized (cache) {
+                var current = cache.get(key);
+                if (current == null || !current.equals(expected)) return false;
+                cache.remove(key);
+                return true;
+            }
         }
     }
 
@@ -159,7 +169,7 @@ final class PhoneOtp {
         }
     }
 
-    enum SlotKind { COOLDOWN, ROLLING_SET, BUCKET_COUNTER }
+    enum SlotKind { COOLDOWN, PHONE_ROLLING, SOURCE_ROLLING, SOURCE_BUCKET }
 
     record ReservedSlot(SlotKind kind, String key, String ownerId, String bucketKey, int windowSeconds, long expiresAt) {}
 
@@ -167,79 +177,110 @@ final class PhoneOtp {
         private final QuotaStore store;
         private final Clock clock;
         private final List<ReservedSlot> slots;
-        private boolean released;
+        private final boolean[] released;
 
         private QuotaReservation(QuotaStore store, Clock clock, List<ReservedSlot> slots) {
             this.store = store;
             this.clock = clock;
             this.slots = List.copyOf(slots);
+            this.released = new boolean[this.slots.size()];
         }
 
         List<ReservedSlot> slots() {
             return slots;
         }
 
-        void release() {
-            if (released) return;
-            released = true;
-            releaseSlots(store, clock, slots);
-        }
-    }
-
-    static void releaseSlots(QuotaStore store, Clock clock, List<ReservedSlot> slots) {
-        if (store == null || slots == null || slots.isEmpty()) return;
-        long now = clock.instant().getEpochSecond();
-        for (int i = slots.size() - 1; i >= 0; i--) {
-            var slot = slots.get(i);
-            switch (slot.kind()) {
-                case COOLDOWN -> store.remove(slot.key(), Map.of("owner", slot.ownerId()));
-                case ROLLING_SET -> releaseRollingEntry(store, slot, now);
-                case BUCKET_COUNTER -> releaseBucketCounter(store, slot, now);
+        boolean release() {
+            boolean allReleased = true;
+            long now = clock.instant().getEpochSecond();
+            for (int i = slots.size() - 1; i >= 0; i--) {
+                if (released[i]) continue;
+                if (releaseSlot(store, slots.get(i), now)) {
+                    released[i] = true;
+                } else {
+                    allReleased = false;
+                }
             }
+            return allReleased;
         }
     }
 
-    private static void releaseRollingEntry(QuotaStore store, ReservedSlot slot, long now) {
+    static boolean releaseSlots(QuotaStore store, Clock clock, List<ReservedSlot> slots) {
+        if (store == null || slots == null || slots.isEmpty()) return true;
+        long now = clock.instant().getEpochSecond();
+        boolean allReleased = true;
+        for (int i = slots.size() - 1; i >= 0; i--) {
+            if (!releaseSlot(store, slots.get(i), now)) allReleased = false;
+        }
+        return allReleased;
+    }
+
+    private static boolean releaseSlot(QuotaStore store, ReservedSlot slot, long now) {
+        return switch (slot.kind()) {
+            case COOLDOWN -> {
+                store.remove(slot.key(), Map.of("owner", slot.ownerId()));
+                yield true;
+            }
+            case PHONE_ROLLING -> releasePhoneRolling(store, slot, now);
+            case SOURCE_ROLLING -> releaseSourceRolling(store, slot, now);
+            case SOURCE_BUCKET -> releaseSourceBucket(store, slot, now);
+        };
+    }
+
+    private static boolean releasePhoneRolling(QuotaStore store, ReservedSlot slot, long now) {
         for (int attempt = 0; attempt < CAS_RETRIES; attempt++) {
             var current = store.get(slot.key());
-            if (current == null || !current.containsKey(slot.ownerId())) return;
+            if (current == null || !current.containsKey(slot.ownerId())) return true;
             var next = pruneRolling(current, now);
             next.remove(slot.ownerId());
             if (next.isEmpty()) {
-                if (store.remove(slot.key(), current)) return;
+                if (store.remove(slot.key(), current)) return true;
             } else {
                 long ttl = maxRemaining(next, now, slot.windowSeconds());
-                if (store.replace(slot.key(), current, next, ttl)) return;
+                if (store.replace(slot.key(), current, next, ttl)) return true;
             }
         }
+        return false;
     }
 
-    private static void releaseBucketCounter(QuotaStore store, ReservedSlot slot, long now) {
-        if (now >= slot.expiresAt()) return;
-        String refundGuard = "cn:otp:refund:" + slot.key() + ":" + slot.ownerId();
-        if (!store.putIfAbsent(refundGuard, Map.of("v", "1"), Math.max(1L, slot.expiresAt() - now + 60L))) {
-            return;
-        }
-        int step = bucketStep(slot.windowSeconds());
-        long minBucket = minActiveBucket(now, slot.windowSeconds(), step);
+    private static boolean releaseSourceRolling(QuotaStore store, ReservedSlot slot, long now) {
+        String rollingKey = slot.bucketKey();
         for (int attempt = 0; attempt < CAS_RETRIES; attempt++) {
             var current = store.get(slot.key());
-            if (current == null) return;
-            String raw = current.get(slot.bucketKey());
-            if (raw == null) return;
-            int count;
-            try { count = Integer.parseInt(raw); } catch (NumberFormatException e) { return; }
-            if (count <= 0) return;
-            var next = pruneBuckets(current, minBucket);
-            if (!next.containsKey(slot.bucketKey())) return;
-            if (count == 1) next.remove(slot.bucketKey());
-            else next.put(slot.bucketKey(), Integer.toString(count - 1));
+            if (current == null || !current.containsKey(rollingKey)) return true;
+            int retention = Math.min(MAX_SOURCE_WINDOW_SECONDS,
+                    Math.max(slot.windowSeconds(), parsePositiveInt(current.get("w"), slot.windowSeconds())));
+            var next = pruneSourceEntries(current, now, retention);
+            next.remove(rollingKey);
             if (next.isEmpty()) {
-                if (store.remove(slot.key(), current)) return;
-            } else if (store.replace(slot.key(), current, next, slot.windowSeconds())) {
-                return;
+                if (store.remove(slot.key(), current)) return true;
+            } else {
+                next.put("w", Integer.toString(retention));
+                if (store.replace(slot.key(), current, next, sourceMapTtl(next, now, retention))) return true;
             }
         }
+        return false;
+    }
+
+    private static boolean releaseSourceBucket(QuotaStore store, ReservedSlot slot, long now) {
+        if (now >= slot.expiresAt()) return true;
+        String refundKey = "x:" + slot.ownerId();
+        for (int attempt = 0; attempt < CAS_RETRIES; attempt++) {
+            var current = store.get(slot.key());
+            if (current == null || current.containsKey(refundKey)) return true;
+            int retention = Math.min(MAX_SOURCE_WINDOW_SECONDS,
+                    Math.max(slot.windowSeconds(), parsePositiveInt(current.get("w"), slot.windowSeconds())));
+            var next = pruneSourceEntries(current, now, retention);
+            int count = parsePositiveInt(next.get(slot.bucketKey()), 0);
+            if (count <= 0) return true;
+            if (count == 1) next.remove(slot.bucketKey());
+            else next.put(slot.bucketKey(), Integer.toString(count - 1));
+            // Commit decrement and idempotency refund marker in ONE atomic CAS update.
+            next.put(refundKey, Long.toString(slot.expiresAt()));
+            next.put("w", Integer.toString(retention));
+            if (store.replace(slot.key(), current, next, sourceMapTtl(next, now, retention))) return true;
+        }
+        return false;
     }
 
     sealed interface QuotaResult permits QuotaResult.Admitted, QuotaResult.Denied {
@@ -270,10 +311,7 @@ final class PhoneOtp {
     boolean reserveSource(String realmId, String address, int maximum, int windowSeconds) {
         if (address == null || address.isBlank()) return false;
         String key = sourceWindowKey(realmId, address);
-        String ownerId = Crypto.randomHex(8);
-        return (maximum <= EXACT_SOURCE_LIMIT
-                ? acquireRollingSet(key, maximum, windowSeconds, ownerId)
-                : acquireBucketCounter(key, maximum, windowSeconds, ownerId)) != null;
+        return acquireSourceSlot(key, maximum, windowSeconds, Crypto.randomHex(8)) != null;
     }
 
     QuotaResult reserveQuota(String realmId, String phone, String source, QuotaPolicy policy) {
@@ -293,14 +331,14 @@ final class PhoneOtp {
                 policy.cooldownSeconds(), now + policy.cooldownSeconds()));
 
         // Per-phone hourly and daily caps ALWAYS use exact rolling windows across every hour/day boundary (up to 200).
-        var hourSlot = acquireRollingSet("cn:otp:ph:" + phoneHash, policy.maxPerPhoneHour(), 3600, ownerId);
+        var hourSlot = acquirePhoneRolling("cn:otp:ph:" + phoneHash, policy.maxPerPhoneHour(), 3600, ownerId);
         if (hourSlot == null) {
             releaseSlots(quotaStore, clock, acquired);
             return new QuotaResult.Denied("phone_hour", 3600);
         }
         acquired.add(hourSlot);
 
-        var daySlot = acquireRollingSet("cn:otp:pd:" + phoneHash, policy.maxPerPhoneDay(), 86400, ownerId);
+        var daySlot = acquirePhoneRolling("cn:otp:pd:" + phoneHash, policy.maxPerPhoneDay(), 86400, ownerId);
         if (daySlot == null) {
             releaseSlots(quotaStore, clock, acquired);
             return new QuotaResult.Denied("phone_day", 86400);
@@ -308,9 +346,7 @@ final class PhoneOtp {
         acquired.add(daySlot);
 
         String sourceWindowKey = sourceWindowKey(realmId, source);
-        var sourceWindowSlot = policy.maxPerSourceWindow() <= EXACT_SOURCE_LIMIT
-                ? acquireRollingSet(sourceWindowKey, policy.maxPerSourceWindow(), policy.sourceWindowSeconds(), ownerId)
-                : acquireBucketCounter(sourceWindowKey, policy.maxPerSourceWindow(), policy.sourceWindowSeconds(), ownerId);
+        var sourceWindowSlot = acquireSourceSlot(sourceWindowKey, policy.maxPerSourceWindow(), policy.sourceWindowSeconds(), ownerId);
         if (sourceWindowSlot == null) {
             releaseSlots(quotaStore, clock, acquired);
             return new QuotaResult.Denied("source_window", policy.sourceWindowSeconds());
@@ -318,9 +354,7 @@ final class PhoneOtp {
         acquired.add(sourceWindowSlot);
 
         String sourceDayKey = "cn:otp:sd:" + Crypto.sha256(realmId + "\n" + source);
-        var sourceDaySlot = policy.maxPerSourceDay() <= EXACT_SOURCE_LIMIT
-                ? acquireRollingSet(sourceDayKey, policy.maxPerSourceDay(), 86400, ownerId)
-                : acquireBucketCounter(sourceDayKey, policy.maxPerSourceDay(), 86400, ownerId);
+        var sourceDaySlot = acquireSourceSlot(sourceDayKey, policy.maxPerSourceDay(), 86400, ownerId);
         if (sourceDaySlot == null) {
             releaseSlots(quotaStore, clock, acquired);
             return new QuotaResult.Denied("source_day", 86400);
@@ -330,7 +364,7 @@ final class PhoneOtp {
         return new QuotaResult.Admitted(new QuotaReservation(quotaStore, clock, acquired));
     }
 
-    private ReservedSlot acquireRollingSet(String key, int maximum, int windowSeconds, String ownerId) {
+    private ReservedSlot acquirePhoneRolling(String key, int maximum, int windowSeconds, String ownerId) {
         long now = clock.instant().getEpochSecond();
         long expiresAt = now + windowSeconds;
         for (int attempt = 0; attempt < CAS_RETRIES; attempt++) {
@@ -338,7 +372,7 @@ final class PhoneOtp {
             if (current == null) {
                 var initial = Map.of(ownerId, Long.toString(expiresAt));
                 if (quotaStore.putIfAbsent(key, initial, windowSeconds)) {
-                    return new ReservedSlot(SlotKind.ROLLING_SET, key, ownerId, "", windowSeconds, expiresAt);
+                    return new ReservedSlot(SlotKind.PHONE_ROLLING, key, ownerId, "", windowSeconds, expiresAt);
                 }
                 continue;
             }
@@ -347,41 +381,70 @@ final class PhoneOtp {
             next.put(ownerId, Long.toString(expiresAt));
             long ttl = maxRemaining(next, now, windowSeconds);
             if (quotaStore.replace(key, current, next, ttl)) {
-                return new ReservedSlot(SlotKind.ROLLING_SET, key, ownerId, "", windowSeconds, expiresAt);
+                return new ReservedSlot(SlotKind.PHONE_ROLLING, key, ownerId, "", windowSeconds, expiresAt);
             }
         }
         return null;
     }
 
-    private ReservedSlot acquireBucketCounter(String key, int maximum, int windowSeconds, String ownerId) {
+    private ReservedSlot acquireSourceSlot(String key, int maximum, int windowSeconds, String ownerId) {
         long now = clock.instant().getEpochSecond();
         int step = bucketStep(windowSeconds);
-        long bucket = now / step;
-        String bucketKey = Long.toString(bucket);
-        long minBucket = minActiveBucket(now, windowSeconds, step);
-        long expiresAt = (bucket + 1L) * step + windowSeconds;
+        long bStart = (now / step) * step;
+        long bEnd = bStart + step - 1L;
+        String bucketKey = "b:" + bStart + ":" + bEnd;
+        String rollingKey = "r:" + ownerId;
+        long rollingExpiry = now + windowSeconds;
         for (int attempt = 0; attempt < CAS_RETRIES; attempt++) {
             var current = quotaStore.get(key);
             if (current == null) {
-                if (quotaStore.putIfAbsent(key, Map.of(bucketKey, "1"), windowSeconds)) {
-                    return new ReservedSlot(SlotKind.BUCKET_COUNTER, key, ownerId, bucketKey, windowSeconds, expiresAt);
+                var initial = new HashMap<String, String>(2);
+                initial.put("w", Integer.toString(windowSeconds));
+                if (maximum <= EXACT_SOURCE_LIMIT) {
+                    initial.put(rollingKey, Long.toString(now));
+                    if (quotaStore.putIfAbsent(key, initial, windowSeconds)) {
+                        return new ReservedSlot(SlotKind.SOURCE_ROLLING, key, ownerId, rollingKey, windowSeconds, rollingExpiry);
+                    }
+                } else {
+                    long bucketExpiry = bEnd + windowSeconds + 1L;
+                    initial.put(bucketKey, "1");
+                    if (quotaStore.putIfAbsent(key, initial, Math.max(1L, bucketExpiry - now))) {
+                        return new ReservedSlot(SlotKind.SOURCE_BUCKET, key, ownerId, bucketKey, windowSeconds, bucketExpiry);
+                    }
                 }
                 continue;
             }
-            var next = pruneBuckets(current, minBucket);
-            int total = 0;
-            for (String value : next.values()) {
-                try { total += Integer.parseInt(value); } catch (NumberFormatException ignored) {}
+            int retention = Math.min(MAX_SOURCE_WINDOW_SECONDS,
+                    Math.max(windowSeconds, parsePositiveInt(current.get("w"), windowSeconds)));
+            var next = pruneSourceEntries(current, now, retention);
+            long myCutoff = now - windowSeconds;
+            int active = 0;
+            int rollingCount = 0;
+            for (var entry : next.entrySet()) {
+                String k = entry.getKey();
+                if (k.startsWith("r:")) {
+                    rollingCount++;
+                    long sentAt = parseLong(entry.getValue(), Long.MIN_VALUE);
+                    if (sentAt > myCutoff) active++;
+                } else if (k.startsWith("b:")) {
+                    long end = parseBucketEnd(k);
+                    if (end > myCutoff) active += parsePositiveInt(entry.getValue(), 0);
+                }
             }
-            if (total >= maximum) return null;
-            int count = 0;
-            String existing = next.get(bucketKey);
-            if (existing != null) {
-                try { count = Integer.parseInt(existing); } catch (NumberFormatException ignored) {}
+            if (active >= maximum) return null;
+            next.put("w", Integer.toString(retention));
+            boolean useRolling = maximum <= EXACT_SOURCE_LIMIT && rollingCount < EXACT_SOURCE_LIMIT;
+            if (useRolling) {
+                next.put(rollingKey, Long.toString(now));
+            } else {
+                int existing = parsePositiveInt(next.get(bucketKey), 0);
+                next.put(bucketKey, Integer.toString(existing + 1));
             }
-            next.put(bucketKey, Integer.toString(count + 1));
-            if (quotaStore.replace(key, current, next, windowSeconds)) {
-                return new ReservedSlot(SlotKind.BUCKET_COUNTER, key, ownerId, bucketKey, windowSeconds, expiresAt);
+            long ttl = sourceMapTtl(next, now, retention);
+            if (quotaStore.replace(key, current, next, ttl)) {
+                return useRolling
+                        ? new ReservedSlot(SlotKind.SOURCE_ROLLING, key, ownerId, rollingKey, windowSeconds, rollingExpiry)
+                        : new ReservedSlot(SlotKind.SOURCE_BUCKET, key, ownerId, bucketKey, windowSeconds, bEnd + retention + 1L);
             }
         }
         return null;
@@ -390,9 +453,7 @@ final class PhoneOtp {
     private static Map<String, String> pruneRolling(Map<String, String> source, long now) {
         var active = new HashMap<String, String>(source.size() + 1);
         source.forEach((id, exp) -> {
-            try {
-                if (Long.parseLong(exp) > now) active.put(id, exp);
-            } catch (NumberFormatException ignored) {}
+            if (parseLong(exp, Long.MIN_VALUE) > now) active.put(id, exp);
         });
         return active;
     }
@@ -400,10 +461,8 @@ final class PhoneOtp {
     private static long maxRemaining(Map<String, String> entries, long now, int fallbackSeconds) {
         long maxExp = now + 1L;
         for (String exp : entries.values()) {
-            try {
-                long value = Long.parseLong(exp);
-                if (value > maxExp) maxExp = value;
-            } catch (NumberFormatException ignored) {}
+            long value = parseLong(exp, Long.MIN_VALUE);
+            if (value > maxExp) maxExp = value;
         }
         return Math.max(1L, Math.min(maxExp - now, Math.max(1L, fallbackSeconds)));
     }
@@ -412,19 +471,65 @@ final class PhoneOtp {
         return Math.max(1, windowSeconds / 24);
     }
 
-    private static long minActiveBucket(long now, int windowSeconds, int step) {
-        long cutoff = now - windowSeconds;
-        return cutoff <= 0 ? 0L : (cutoff / step) + 1L;
-    }
-
-    private static Map<String, String> pruneBuckets(Map<String, String> source, long minBucket) {
-        var active = new HashMap<String, String>(source.size() + 1);
-        source.forEach((bucketStr, count) -> {
-            try {
-                if (Long.parseLong(bucketStr) >= minBucket) active.put(bucketStr, count);
-            } catch (NumberFormatException ignored) {}
+    private static Map<String, String> pruneSourceEntries(Map<String, String> source, long now, int retention) {
+        long retainCutoff = now - retention;
+        var active = new HashMap<String, String>(source.size() + 2);
+        source.forEach((k, v) -> {
+            if (k.startsWith("r:")) {
+                if (parseLong(v, Long.MIN_VALUE) > retainCutoff) active.put(k, v);
+            } else if (k.startsWith("b:")) {
+                long end = parseBucketEnd(k);
+                int count = parsePositiveInt(v, 0);
+                if (end > retainCutoff && count > 0) active.put(k, v);
+            } else if (k.startsWith("x:")) {
+                if (parseLong(v, Long.MIN_VALUE) > now) active.put(k, v);
+            }
         });
         return active;
+    }
+
+    private static long sourceMapTtl(Map<String, String> entries, long now, int retention) {
+        long maxExpiry = now + 1L;
+        for (var entry : entries.entrySet()) {
+            String k = entry.getKey();
+            long candidate = Long.MIN_VALUE;
+            if (k.startsWith("r:")) {
+                long sentAt = parseLong(entry.getValue(), Long.MIN_VALUE);
+                if (sentAt != Long.MIN_VALUE) candidate = sentAt + retention;
+            } else if (k.startsWith("b:")) {
+                long end = parseBucketEnd(k);
+                if (end != Long.MIN_VALUE) candidate = end + retention + 1L;
+            } else if (k.startsWith("x:")) {
+                candidate = parseLong(entry.getValue(), Long.MIN_VALUE);
+            }
+            if (candidate > maxExpiry) maxExpiry = candidate;
+        }
+        return Math.max(1L, maxExpiry - now);
+    }
+
+    private static long parseBucketEnd(String key) {
+        int last = key.lastIndexOf(':');
+        if (last <= 2 || last + 1 >= key.length()) return Long.MIN_VALUE;
+        return parseLong(key.substring(last + 1), Long.MIN_VALUE);
+    }
+
+    private static long parseLong(String value, long fallback) {
+        if (value == null) return fallback;
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static int parsePositiveInt(String value, int fallback) {
+        if (value == null) return fallback;
+        try {
+            int parsed = Integer.parseInt(value);
+            return parsed > 0 ? parsed : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private static String sourceWindowKey(String realmId, String address) {

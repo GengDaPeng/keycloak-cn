@@ -92,8 +92,7 @@ final class PhoneNumberStore {
     }
 
     OperationReceipt readOperation(String subject, String clientId, String operationId) {
-        String digest = Crypto.sha256(clientId + "\n" + operationId);
-        String prefix = digest + ":";
+        String prefix = Crypto.sha256(clientId + "\n" + operationId) + ":";
         var values = em.createQuery("""
                 select coalesce(a.value, a.longValue) from UserAttributeEntity a
                 where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
@@ -101,13 +100,9 @@ final class PhoneNumberStore {
                 .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", OPERATION)
                 .getResultList();
         for (String raw : values) {
-            if (raw != null && raw.startsWith(prefix)) {
-                String[] parts = raw.split(":", 3);
-                if (parts.length == 3) {
-                    try {
-                        return new OperationReceipt(subject, operationId, parts[1], Long.parseLong(parts[2]));
-                    } catch (NumberFormatException ignored) {}
-                }
+            var parsed = parseReceipt(raw);
+            if (parsed != null && parsed.normalizedRow().startsWith(prefix)) {
+                return new OperationReceipt(subject, operationId, parsed.phoneRev(), parsed.completedAt());
             }
         }
         return null;
@@ -115,8 +110,7 @@ final class PhoneNumberStore {
 
     boolean recordOperation(UserModel target, String subject, String clientId, String operationId,
                             String phoneRev, long completedAt) {
-        String digest = Crypto.sha256(clientId + "\n" + operationId);
-        String prefix = digest + ":";
+        String prefix = Crypto.sha256(clientId + "\n" + operationId) + ":";
         var existing = em.createQuery("""
                 select coalesce(a.value, a.longValue) from UserAttributeEntity a
                 where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
@@ -126,19 +120,39 @@ final class PhoneNumberStore {
         long cutoff = completedAt - RECEIPT_RETENTION_SECONDS;
         var retained = new ArrayList<String>(existing.size() + 1);
         for (String raw : existing) {
-            if (raw == null) continue;
-            if (raw.startsWith(prefix)) return false;
-            String[] parts = raw.split(":", 3);
-            if (parts.length == 3) {
-                try {
-                    if (Long.parseLong(parts[2]) >= cutoff) retained.add(raw);
-                } catch (NumberFormatException ignored) {}
-            }
+            var parsed = parseReceipt(raw);
+            if (parsed == null) continue;
+            if (parsed.normalizedRow().startsWith(prefix)) return false;
+            if (parsed.completedAt() >= cutoff) retained.add(parsed.normalizedRow());
         }
         // Fixed 109-char ASCII encoding (<255 bytes): sha256(clientId\nopId):phoneRev:completedAt.
         retained.add(prefix + phoneRev + ":" + completedAt);
         target.setAttribute(OPERATION, retained);
         return true;
+    }
+
+    private record ParsedReceipt(String normalizedRow, String phoneRev, long completedAt) {}
+
+    private static ParsedReceipt parseReceipt(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        if (raw.indexOf(':') == 64) {
+            String[] parts = raw.split(":", 3);
+            if (parts.length == 3) {
+                try {
+                    return new ParsedReceipt(raw, parts[1], Long.parseLong(parts[2]));
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        // Backward-compatible upgrade for receipts written by pre-release 02b5add (clientId|opId|phoneRev|completedAt).
+        String[] legacy = raw.split("\\|", 4);
+        if (legacy.length == 4 && !legacy[0].isEmpty() && !legacy[1].isEmpty()) {
+            try {
+                long completedAt = Long.parseLong(legacy[3]);
+                String migrated = Crypto.sha256(legacy[0] + "\n" + legacy[1]) + ":" + legacy[2] + ":" + completedAt;
+                return new ParsedReceipt(migrated, legacy[2], completedAt);
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
     }
 
     static boolean lockPasswordActionAndHasPassword(KeycloakSession session, RealmModel realm, String subject) {

@@ -518,4 +518,48 @@ class AccountSecurityResourceTest {
         assertEquals("rate_limited", limited.get("error"));
         assertEquals("phone_cooldown", limited.get("limitScope"));
     }
+
+    @Test void invalidEndpointUriReturnsNotSentWithoutConsumingQuotaAcrossSendEndpoints() throws Exception {
+        config.put("cn_sms_max_sends_per_ip", "1");
+        config.put("cn_own_phone_clients", "jwxt-web");
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+
+        // AccountSecurityResource.sendOld returns 503 NOT_SENT without consuming quota
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", "10.0.0.88")), 503));
+
+        // OwnPhoneResource.send returns 503 NOT_SENT without consuming quota
+        var ownApi = new OwnPhoneResource(session);
+        when(session.getContext().getConnection().getRemoteAddr()).thenReturn("10.0.0.88");
+        var humanToken = new AccessToken();
+        humanToken.subject(SUBJECT);
+        humanToken.issuedFor("jwxt-web");
+        auth = new AuthResult(user, null, humanToken, browserClient);
+        var cap = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
+                new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
+        String cid = cap.challengeId();
+        cache.put(LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, cid), 180,
+                Map.of("hash", LocalCaptchaService.digest(cid, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> ownApi.send(new OwnPhoneResource.Input(OLD_PHONE, cid, "ABCDE", null, null)), 503));
+
+        // Restore valid sender and verify quota was NOT consumed by either pre-send endpoint failure
+        auth = new AuthResult(service, null, token, client);
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", "10.0.0.88")), 200);
+        verify(sender).send(sent.capture());
+        String proofToken = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", sent.getValue().code())), 200).get("proofToken");
+
+        // AccountSecurityResource.sendNew with invalid endpoint returns 503 NOT_SENT without binding target phone
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", proofToken, NEW_PHONE, "10.0.0.89")), 503));
+        // Proof remains unbound so a different new phone succeeds once sender endpoint is fixed
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", proofToken, "13900001997", "10.0.0.89")), 200);
+    }
 }

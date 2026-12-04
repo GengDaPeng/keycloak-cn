@@ -19,7 +19,7 @@ public final class AliyunSmsSender implements SmsSender {
     public AliyunSmsSender(URI endpoint, String accessKeyId, String secret, String signName, String templateCode) {
         URI validated = HttpTransport.endpoint(endpoint, Boolean.parseBoolean(System.getenv("KC_CN_ALLOW_INSECURE_HTTP")));
         if (validated.getRawQuery() != null || validated.getRawFragment() != null) {
-            throw new IllegalArgumentException("Endpoint must omit query and fragment");
+            throw new HttpTransport.InvalidEndpointException("Endpoint must omit query and fragment");
         }
         this.endpoint = validated.getRawPath().isEmpty() ? validated.resolve("/") : validated;
         this.accessKeyId = accessKeyId;
