@@ -5,6 +5,7 @@ import Template from "./Template";
 import type { KcContext } from "./KcContext";
 import Login from "./pages/Login";
 import CnPhoneLogin from "./pages/CnPhoneLogin";
+import CnPhoneConsent from "./pages/CnPhoneConsent";
 import CnLocalCaptcha from "./pages/CnLocalCaptcha";
 import { WalletLogin, CredentialOffer } from "./pages/Wallet";
 
@@ -18,6 +19,8 @@ export default function KcPage({ kcContext }: { kcContext: KcContext }) {
             return <Login {...{ kcContext, i18n }} />;
         case "cn-phone-login.ftl":
             return <CnPhoneLogin {...{ kcContext, i18n }} />;
+        case "cn-phone-consent.ftl":
+            return <CnPhoneConsent {...{ kcContext, i18n }} />;
         case "cn-local-captcha.ftl":
             return <CnLocalCaptcha {...{ kcContext, i18n }} />;
         case "login-oid4vp.ftl":

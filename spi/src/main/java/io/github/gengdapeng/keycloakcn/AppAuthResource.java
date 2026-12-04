@@ -120,33 +120,55 @@ public final class AppAuthResource implements RealmResourceProvider {
         String source = source(input.source());
         var cache = session.singleUseObjects();
         var sms = caller.sms();
+        PhoneOtp.QuotaReservation reservation = null;
+        SmsSender sender;
+        int ttl;
+        int attempts;
+        PhoneOtp.QuotaPolicy quota;
+        PhoneAccounts accounts;
         try {
-            var accounts = accounts(caller);
-            var sender = SmsSenders.create(sms);
-            int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
-            int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            int cooldown = sms.integer("sendCooldownSeconds", 60, 1, 600);
-            int maxSends = sms.integer("maxSendsPerIp", 60, 1, 1000);
-            int window = sms.integer("ipWindowSeconds", 3600, 60, 86400);
-            if (!acceptCaptcha(caller, source, input, cache)) return failure(403, "captcha_required");
-            var otp = new PhoneOtp(cache);
-            String realmId = caller.realm().getId();
-            if (!otp.reserveSource(realmId, source, maxSends, window) || !otp.reserveSend(realmId, phone, cooldown)) {
-                return failure(429, "rate_limited");
-            }
-            String id = Crypto.randomHex(16);
-            String code = PhoneOtp.code();
-            var state = otp.create(id, phone, code, ttl, attempts);
-            sender.send(new SmsSender.Message(id, phone, code, "app-login", ttl));
-            String key = caller.otpKey(phone);
-            accounts.store().lockAppOtp(key, caller.client().getId());
-            var previous = cache.get(key);
-            if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
-            cache.put(key, ttl, PhoneOtp.encode(state));
-            return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", cooldown));
-        } catch (IOException | IllegalArgumentException e) {
+            accounts = accounts(caller);
+            sender = SmsSenders.create(sms);
+            ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
+            attempts = sms.integer("maxAttempts", 5, 1, 10);
+            quota = PhoneOtp.QuotaPolicy.from(sms);
+        } catch (HttpTransport.InvalidEndpointException e) {
+            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
+        } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }
+        if (!acceptCaptcha(caller, source, input, cache)) return failure(403, "captcha_required");
+        var otp = PhoneOtp.forSession(session);
+        String realmId = caller.realm().getId();
+        var decision = otp.reserveQuota(realmId, phone, source, quota);
+        if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
+        }
+        reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
+        String id = Crypto.randomHex(16);
+        String code = PhoneOtp.code();
+        var state = otp.create(id, phone, code, ttl, attempts);
+        try {
+            sender.send(new SmsSender.Message(id, phone, code, "app-login", ttl));
+        } catch (SmsDeliveryException e) {
+            if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
+                PhoneOtp.releaseWithRetry(session, reservation);
+                return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
+            }
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+        } catch (IOException e) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+        } catch (IllegalArgumentException e) {
+            PhoneOtp.releaseWithRetry(session, reservation);
+            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
+        }
+        String key = caller.otpKey(phone);
+        accounts.store().lockAppOtp(key, caller.client().getId());
+        var previous = cache.get(key);
+        if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
+        cache.put(key, ttl, PhoneOtp.encode(state));
+        return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
     }
 
     private boolean acceptCaptcha(Caller caller, String source, SendInput input, SingleUseObjectProvider cache) {
@@ -182,7 +204,7 @@ public final class AppAuthResource implements RealmResourceProvider {
         var matches = accounts.lookup(phone);
         if (matches.size() > 1) return failure(403, "account_unavailable");
         boolean precheck = matches.isEmpty() && caller.registration() && !hasRef;
-        var result = new PhoneOtp(cache).verify(PhoneOtp.decode(data), phone, input.code(), !precheck);
+        var result = PhoneOtp.forSession(session).verify(PhoneOtp.decode(data), phone, input.code(), !precheck);
         switch (result) {
             case EXPIRED -> { return failure(401, "code_expired"); }
             case LOCKED -> { return failure(429, "code_limited"); }

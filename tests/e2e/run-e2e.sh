@@ -104,9 +104,10 @@ E2E_FIXTURE=$(new_secret)
 E2E_IDP_SECRET=$(new_secret)
 E2E_ALIYUN_SECRET=$(new_secret)
 E2E_WEBHOOK_SECRET=$(new_secret)
+E2E_CONSENT_SECRET=$(new_secret)
 E2E_USER_PASSWORD=$(new_secret)
 E2E_ADMIN_PASSWORD=$(new_secret)
-export E2E_FIXTURE E2E_IDP_SECRET E2E_ALIYUN_SECRET E2E_WEBHOOK_SECRET E2E_USER_PASSWORD E2E_ADMIN_PASSWORD
+export E2E_FIXTURE E2E_IDP_SECRET E2E_ALIYUN_SECRET E2E_WEBHOOK_SECRET E2E_CONSENT_SECRET E2E_USER_PASSWORD E2E_ADMIN_PASSWORD
 db_password=$(new_secret)
 docker network create --internal "$network" >/dev/null
 docker run -d --name "$gateway" --network bridge -p 127.0.0.1::8000 \
@@ -115,7 +116,7 @@ docker network connect "$network" "$gateway"
 gateway_addr=$(docker port "$gateway" 8000/tcp)
 export E2E_ORIGIN="http://$gateway_addr"
 docker run -d --name "$mock" --network "$network" --network-alias mock \
-  -e E2E_FIXTURE -e E2E_IDP_SECRET -e E2E_ALIYUN_SECRET -e E2E_WEBHOOK_SECRET -e E2E_ORIGIN \
+  -e E2E_FIXTURE -e E2E_IDP_SECRET -e E2E_ALIYUN_SECRET -e E2E_WEBHOOK_SECRET -e E2E_CONSENT_SECRET -e E2E_ORIGIN \
   -v "$here:/e2e:ro" python:3.12-slim python /e2e/mock.py >/dev/null
 docker run -d --name "$db" --network "$network" --network-alias postgres \
   -e POSTGRES_DB=keycloak -e POSTGRES_USER=keycloak -e POSTGRES_PASSWORD="$db_password" \
@@ -151,6 +152,7 @@ start_server() {
     -e KC_CN_SMS_ACCESS_KEY_ID=e2e-aliyun -e KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET="$E2E_ALIYUN_SECRET" \
     -e KC_CN_ALLOW_INSECURE_HTTP=true -e KC_CN_TEST_CAPTCHA_HMAC_KEY \
     -e KC_CN_SMS_WEBHOOK_SECRET="$E2E_WEBHOOK_SECRET" \
+    -e KC_CN_SMS_CONSENT_SECRET="$E2E_CONSENT_SECRET" \
     -v "$artifacts/cn-example-realm.json:/opt/keycloak/data/import/cn-example-realm.json:ro" \
     "$@" >/dev/null
   wait_until 150 curl -fsS --max-time 4 "$E2E_ORIGIN/realms/cn-example/.well-known/openid-configuration"

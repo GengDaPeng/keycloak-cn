@@ -80,11 +80,58 @@ class SmsContractTest {
     @Test
     void transportRequiresHttpsUnlessExplicitlyAllowed() {
         var local = URI.create("http://localhost/sms");
-        assertThrows(IllegalArgumentException.class, () -> HttpTransport.endpoint(local, false));
+        assertThrows(HttpTransport.InvalidEndpointException.class, () -> HttpTransport.endpoint(local, false));
         assertEquals(local, HttpTransport.endpoint(local, true));
         var secure = URI.create("https://sms.example.test/send");
         assertEquals(secure, HttpTransport.endpoint(secure, false));
-        assertThrows(IllegalArgumentException.class, () -> HttpTransport.endpoint(URI.create("ftp://host/send"), true));
+        assertThrows(HttpTransport.InvalidEndpointException.class, () -> HttpTransport.endpoint(URI.create("ftp://host/send"), true));
+        assertThrows(HttpTransport.InvalidEndpointException.class,
+                () -> new WebhookSmsSender(URI.create("ftp://sms.example.test/send"), "secret"));
+        assertThrows(HttpTransport.InvalidEndpointException.class,
+                () -> new AliyunSmsSender(URI.create("https://dysmsapi.aliyuncs.com/?foo=bar"), "id", "sec", "sig", "tpl"));
+    }
+
+    @Test
+    void deliveryFailureOutcomeClassifiesNotSentVsUnknown() throws Exception {
+        try (var server = new TestHttpServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            int status = switch (path) {
+                case "/bad" -> 400;
+                case "/request-timeout" -> 408;
+                case "/unavailable" -> 503;
+                case "/timeout" -> 504;
+                default -> 500;
+            };
+            TestHttpServer.json(exchange, status, "{}");
+        })) {
+            var bad = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/bad"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, bad.outcome());
+            var reqTimeout = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/request-timeout"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, reqTimeout.outcome());
+            var unavail = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/unavailable"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, unavail.outcome());
+            var timeout = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/timeout"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, timeout.outcome());
+            var err = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/err"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, err.outcome());
+        }
+        try (var server = new TestHttpServer(exchange -> {
+            String body = exchange.getRequestURI().getPath().equals("/missing")
+                    ? "{\"Message\":\"ambiguous\"}" : "{\"Code\":\"isv.MOBILE_NUMBER_ILLEGAL\"}";
+            TestHttpServer.json(exchange, 200, body);
+        })) {
+            var biz = assertThrows(SmsDeliveryException.class,
+                    () -> new AliyunSmsSender(server.uri("/explicit"), "id", "sec", "sig", "tpl").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, biz.outcome());
+            var missing = assertThrows(SmsDeliveryException.class,
+                    () -> new AliyunSmsSender(server.uri("/missing"), "id", "sec", "sig", "tpl").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, missing.outcome());
+        }
     }
 
     private static SmsSender.Message message() {

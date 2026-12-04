@@ -5,6 +5,7 @@ import java.util.Objects;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.representations.userprofile.config.UPConfig;
 import org.keycloak.userprofile.UserProfileProvider;
 import org.keycloak.storage.UserStorageProvider;
@@ -18,7 +19,8 @@ final class PhoneAccounts {
 
     PhoneAccounts(KeycloakSession session, RealmModel realm, String attribute) {
         if (!attribute.matches("[a-zA-Z][a-zA-Z0-9_]{0,63}") || List.of(
-                VERIFIED, PhoneNumberStore.REVISION, "username", "email", "firstName", "lastName", "emailVerified", "enabled").contains(attribute)) {
+                VERIFIED, PhoneNumberStore.REVISION, PhoneNumberStore.OPERATION,
+                "username", "email", "firstName", "lastName", "emailVerified", "enabled").contains(attribute)) {
             throw new IllegalArgumentException("Invalid phone attribute");
         }
         this.session = session;
@@ -31,12 +33,12 @@ final class PhoneAccounts {
 
     static void requireProtected(UPConfig profile, String name) {
         var managed = profile.getAttributes() == null ? null : profile.getAttribute(name);
-        boolean revision = PhoneNumberStore.REVISION.equals(name);
+        boolean internalReadOnly = PhoneNumberStore.REVISION.equals(name) || PhoneNumberStore.OPERATION.equals(name);
         var policy = profile.getUnmanagedAttributePolicy();
         boolean writable = managed == null
-                ? policy == UPConfig.UnmanagedAttributePolicy.ENABLED || (revision && policy == UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT)
+                ? policy == UPConfig.UnmanagedAttributePolicy.ENABLED || (internalReadOnly && policy == UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT)
                 : managed.getPermissions() != null && managed.getPermissions().getEdit() != null
-                        && (managed.getPermissions().getEdit().contains("user") || (revision && !managed.getPermissions().getEdit().isEmpty()));
+                        && (managed.getPermissions().getEdit().contains("user") || (internalReadOnly && !managed.getPermissions().getEdit().isEmpty()));
         if (writable) throw new IllegalArgumentException("Phone attributes must be protected from profile edits");
     }
 
@@ -48,6 +50,23 @@ final class PhoneAccounts {
 
     static boolean verified(UserModel user) {
         return user.getAttributeStream(VERIFIED).limit(2).toList().equals(List.of("true"));
+    }
+
+    static String verifiedPhone(UserModel user, String attribute) {
+        if (user == null || !verified(user)) return null;
+        var values = user.getAttributeStream(attribute).limit(2).toList();
+        if (values.size() != 1) return null;
+        return PhoneOtp.normalize(values.getFirst());
+    }
+
+    static String maskPhone(String phone) {
+        String normalized = PhoneOtp.normalize(phone);
+        if (normalized == null) return "";
+        return normalized.substring(0, 3) + "****" + normalized.substring(7);
+    }
+
+    static boolean hasPassword(UserModel user) {
+        return user != null && user.credentialManager().isConfiguredFor(PasswordCredentialModel.TYPE);
     }
 
     static String deliveryDenial(List<UserModel> matches, boolean registration) {
@@ -74,7 +93,9 @@ final class PhoneAccounts {
     }
 
     void requireProtectedRevision() {
-        requireProtected(session.getProvider(UserProfileProvider.class).getConfiguration(), PhoneNumberStore.REVISION);
+        var profile = session.getProvider(UserProfileProvider.class).getConfiguration();
+        requireProtected(profile, PhoneNumberStore.REVISION);
+        requireProtected(profile, PhoneNumberStore.OPERATION);
     }
 
     UserModel register(String phone) {

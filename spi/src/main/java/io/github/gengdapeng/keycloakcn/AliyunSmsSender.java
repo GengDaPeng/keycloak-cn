@@ -17,7 +17,11 @@ public final class AliyunSmsSender implements SmsSender {
     private final String templateCode;
 
     public AliyunSmsSender(URI endpoint, String accessKeyId, String secret, String signName, String templateCode) {
-        this.endpoint = endpoint.getRawPath().isEmpty() ? endpoint.resolve("/") : endpoint;
+        URI validated = HttpTransport.endpoint(endpoint, Boolean.parseBoolean(System.getenv("KC_CN_ALLOW_INSECURE_HTTP")));
+        if (validated.getRawQuery() != null || validated.getRawFragment() != null) {
+            throw new HttpTransport.InvalidEndpointException("Endpoint must omit query and fragment");
+        }
+        this.endpoint = validated.getRawPath().isEmpty() ? validated.resolve("/") : validated;
         this.accessKeyId = accessKeyId;
         this.secret = secret;
         this.signName = signName;
@@ -42,8 +46,12 @@ public final class AliyunSmsSender implements SmsSender {
             if (!name.equals("host")) request.header(name, value);
         });
         request.header("Authorization", authorization("POST", uri, headers, hash, accessKeyId, secret));
-        if (!"OK".equals(HttpTransport.json(request.build()).path("Code").textValue())) {
-            throw new IOException("Aliyun rejected the SMS request");
+        String code = HttpTransport.json(request.build()).path("Code").textValue();
+        if (!"OK".equals(code)) {
+            var outcome = code != null && !code.isBlank()
+                    ? SmsDeliveryException.Outcome.NOT_SENT
+                    : SmsDeliveryException.Outcome.UNKNOWN;
+            throw new SmsDeliveryException(outcome, "Aliyun rejected or returned an ambiguous SMS response");
         }
     }
 

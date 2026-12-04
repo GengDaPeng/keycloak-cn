@@ -1,0 +1,567 @@
+package io.github.gengdapeng.keycloakcn;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.keycloak.events.EventBuilder;
+import org.keycloak.events.EventType;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
+import org.keycloak.models.ClientModel;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakTransaction;
+import org.keycloak.models.RealmModel;
+import org.keycloak.models.UserModel;
+import org.keycloak.models.UserProvider;
+import org.keycloak.models.credential.PasswordCredentialModel;
+import org.keycloak.representations.AccessToken;
+import org.keycloak.representations.userprofile.config.UPAttribute;
+import org.keycloak.representations.userprofile.config.UPAttributePermissions;
+import org.keycloak.representations.userprofile.config.UPConfig;
+import org.keycloak.services.managers.AppAuthManager.BearerTokenAuthenticator;
+import org.keycloak.services.managers.AuthenticationManager.AuthResult;
+import org.keycloak.userprofile.UserProfileProvider;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
+
+class AccountSecurityResourceTest {
+    private static final String SUBJECT = "user-subject-1";
+    private static final String OLD_PHONE = "13900001111";
+    private static final String NEW_PHONE = "13900002222";
+    private static final String LOGIN_REF = "login_sess_123456";
+    private static final String OP_ID = "op_phone_change_01";
+
+    private final TestState.Time clock = new TestState.Time();
+    private final TestState cache = new TestState(clock);
+    private final KeycloakSession session = mock(RETURNS_DEEP_STUBS);
+    private final RealmModel realm = mock();
+    private final ClientModel client = mock();
+    private final ClientModel browserClient = mock();
+    private final UserModel service = mock();
+    private final UserModel user = mock(RETURNS_DEEP_STUBS);
+    private final SmsSender sender = mock();
+    private final AccessToken token = new AccessToken();
+    private final Map<String, String> config = new HashMap<>();
+    private final Map<String, PhoneNumberStore.OperationReceipt> committedOps = new HashMap<>();
+    private final Map<String, PhoneNumberStore.OperationReceipt> pendingOps = new HashMap<>();
+    private final AccountSecurityResource api = new AccountSecurityResource(session);
+
+    private AuthResult auth;
+    private boolean tokenError;
+    private boolean hasPassword = true;
+    private boolean phoneVerified = true;
+    private boolean newPhoneOccupied;
+    private boolean flushError;
+    private String dbPhone = OLD_PHONE;
+    private String dbRev = "rev-initial-01";
+    private MockedConstruction<BearerTokenAuthenticator> bearers;
+    private MockedConstruction<PhoneNumberStore> stores;
+    private MockedConstruction<EventBuilder> events;
+    private MockedStatic<SmsSenders> senders;
+
+    @BeforeEach void setup() {
+        when(session.users()).thenReturn(mock(UserProvider.class));
+        when(session.singleUseObjects()).thenReturn(cache);
+        when(session.getKeycloakSessionFactory()).thenReturn(null);
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
+        when(session.getContext().getRealm()).thenReturn(realm);
+        when(realm.getId()).thenReturn("realm");
+        when(realm.isEnabled()).thenReturn(true);
+        when(realm.getAttribute(anyString())).thenAnswer(call -> config.get(call.getArgument(0)));
+        config.put("cn_account_security_clients", "bff");
+        config.put("cn_account_security_target_clients", "jwxt-web");
+
+        when(client.getId()).thenReturn("internal-bff");
+        when(client.getClientId()).thenReturn("bff");
+        when(client.isEnabled()).thenReturn(true);
+        when(client.isServiceAccountsEnabled()).thenReturn(true);
+
+        when(browserClient.getClientId()).thenReturn("jwxt-web");
+        when(browserClient.isEnabled()).thenReturn(true);
+        when(browserClient.isPublicClient()).thenReturn(false);
+        when(browserClient.isStandardFlowEnabled()).thenReturn(true);
+        when(realm.getClientByClientId("jwxt-web")).thenReturn(browserClient);
+
+        when(service.isServiceAccount()).thenReturn(true);
+        when(service.getServiceAccountClientLink()).thenReturn("internal-bff");
+        token.issuedFor("bff");
+        auth = new AuthResult(service, null, token, client);
+
+        var profile = mock(UserProfileProvider.class);
+        doReturn(profile).when(session).getProvider(UserProfileProvider.class);
+        when(profile.getConfiguration()).thenReturn(new UPConfig());
+
+        when(user.getId()).thenReturn(SUBJECT);
+        when(user.isEnabled()).thenReturn(true);
+        when(user.isServiceAccount()).thenReturn(false);
+        when(user.getFederationLink()).thenReturn(null);
+        when(user.credentialManager().isConfiguredFor(PasswordCredentialModel.TYPE)).thenAnswer(call -> hasPassword);
+        when(user.getAttributeStream(PhoneAccounts.DEFAULT_ATTRIBUTE)).thenAnswer(call -> Stream.of(dbPhone));
+        when(user.getAttributeStream(PhoneAccounts.VERIFIED)).thenAnswer(call -> phoneVerified ? Stream.of("true") : Stream.empty());
+        when(session.users().getUserById(realm, SUBJECT)).thenReturn(user);
+
+        bearers = mockConstruction(BearerTokenAuthenticator.class, withSettings().defaultAnswer(RETURNS_SELF),
+                (bearer, unused) -> when(bearer.authenticate()).thenAnswer(call -> {
+                    if (tokenError) throw new WebApplicationException(401);
+                    return auth;
+                }));
+        stores = mockConstruction(PhoneNumberStore.class, (store, unused) -> {
+            when(store.readForSend(SUBJECT)).thenAnswer(call -> new PhoneNumberStore.Snapshot(dbPhone, dbRev));
+            when(store.lockForConfirm(eq(SUBJECT), anyString())).thenAnswer(call -> new PhoneNumberStore.Snapshot(dbPhone, dbRev));
+            when(store.occupiedByOther(eq(NEW_PHONE), eq(SUBJECT))).thenAnswer(call -> newPhoneOccupied);
+            when(store.readOperation(anyString(), anyString(), anyString())).thenAnswer(call ->
+                    committedOps.get(call.getArgument(0) + "|" + call.getArgument(1) + "|" + call.getArgument(2)));
+            when(store.recordOperation(any(), anyString(), anyString(), anyString(), anyString(), anyLong())).thenAnswer(call -> {
+                String k = call.getArgument(1) + "|" + call.getArgument(2) + "|" + call.getArgument(3);
+                if (committedOps.containsKey(k)) return false;
+                pendingOps.put(k, new PhoneNumberStore.OperationReceipt(
+                        call.getArgument(1), call.getArgument(3), call.getArgument(4), call.getArgument(5)));
+                return true;
+            });
+            doAnswer(call -> {
+                if (flushError) {
+                    pendingOps.clear();
+                    throw new IllegalStateException("db flush failed");
+                }
+                committedOps.putAll(pendingOps);
+                pendingOps.clear();
+                return null;
+            }).when(store).flush();
+        });
+        events = mockConstruction(EventBuilder.class, withSettings().defaultAnswer(RETURNS_SELF));
+        senders = mockStatic(SmsSenders.class);
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+    }
+
+    @AfterEach void closeMocks() {
+        senders.close();
+        events.close();
+        stores.close();
+        bearers.close();
+    }
+
+    private static Response call(Supplier<Response> request, int status) {
+        Response response;
+        try { response = request.get(); }
+        catch (WebApplicationException e) { response = e.getResponse(); }
+        assertEquals(status, response.getStatus());
+        assertEquals("no-store", response.getHeaderString("Cache-Control"));
+        assertEquals("application/json", response.getMediaType().toString());
+        return response;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> body(Supplier<Response> request, int status) {
+        return (Map<String, Object>) call(request, status).getEntity();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"realm", "disabledRealm", "absent", "invalid", "client", "disabledClient", "public",
+            "serviceDisabled", "human", "foreignService", "azp", "emptyList", "unlisted"})
+    void authorization(String reason) {
+        switch (reason) {
+            case "realm" -> when(session.getContext().getRealm()).thenReturn(null);
+            case "disabledRealm" -> when(realm.isEnabled()).thenReturn(false);
+            case "absent" -> auth = null;
+            case "invalid" -> tokenError = true;
+            case "client" -> auth = new AuthResult(service, null, token, null);
+            case "disabledClient" -> when(client.isEnabled()).thenReturn(false);
+            case "public" -> when(client.isPublicClient()).thenReturn(true);
+            case "serviceDisabled" -> when(client.isServiceAccountsEnabled()).thenReturn(false);
+            case "human" -> when(service.isServiceAccount()).thenReturn(false);
+            case "foreignService" -> when(service.getServiceAccountClientLink()).thenReturn("other-client");
+            case "azp" -> token.issuedFor("other");
+            case "emptyList" -> config.clear();
+            case "unlisted" -> config.put("cn_account_security_clients", "other-bff");
+        }
+        if (reason.equals("absent") || reason.equals("invalid")) {
+            var response = call(api::status, 401);
+            assertEquals("Bearer", response.getHeaderString("WWW-Authenticate"));
+            assertEquals(Map.of("error", "token_required"), response.getEntity());
+        } else {
+            assertEquals(Map.of("error", reason.equals("realm") || reason.equals("disabledRealm")
+                    ? "realm_unavailable" : "client_forbidden"), body(api::status, 403));
+        }
+    }
+
+    @Test void statusAudienceAndProtectedRevisionGuard() {
+        assertEquals(Map.of("available", true), body(api::status, 200));
+        verify(bearers.constructed().getFirst()).setAudience("cn-account-security");
+        config.put("cn_account_security_audience", "custom-sec-api");
+        assertEquals(Map.of("available", true), body(api::status, 200));
+        verify(bearers.constructed().getLast()).setAudience("custom-sec-api");
+
+        var profile = new UPConfig();
+        var revAttr = new UPAttribute(PhoneNumberStore.REVISION);
+        revAttr.setPermissions(new UPAttributePermissions(java.util.Set.of("admin", "user"), java.util.Set.of("admin", "user")));
+        profile.addOrReplaceAttribute(revAttr);
+        when(session.getProvider(UserProfileProvider.class).getConfiguration()).thenReturn(profile);
+        assertEquals(Map.of("error", "unavailable"), body(api::status, 503));
+    }
+
+    @Test void twoStepSmsPhoneChangeFullSuccessAndIdempotentReceipt() throws Exception {
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        assertEquals(Map.of("status", "SENT", "expiresIn", 300, "cooldownSeconds", 60),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, "10.0.0.1")), 200));
+        verify(sender).send(sent.capture());
+        assertEquals("phone-change-old", sent.getValue().scene());
+        assertEquals(OLD_PHONE, sent.getValue().phone());
+        String oldCode = sent.getValue().code();
+
+        // Wrong old code fails without issuing proof
+        assertEquals(Map.of("error", "code_invalid"),
+                body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "APP", LOGIN_REF, OP_ID, "000000")), 401));
+
+        // Correct old code issues bound proof
+        var verified = body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "APP", LOGIN_REF, OP_ID, oldCode)), 200);
+        assertEquals("VERIFIED", verified.get("status"));
+        String proofToken = (String) verified.get("proofToken");
+        assertNotNull(proofToken);
+
+        // Old code cannot be replayed
+        assertEquals(Map.of("error", "code_expired"),
+                body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "APP", LOGIN_REF, OP_ID, oldCode)), 401));
+
+        // Same phone rejected
+        assertEquals(Map.of("error", "phone_unchanged"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, OLD_PHONE, "10.0.0.1")), 400));
+
+        // Confirm without new/send rejected
+        assertEquals(Map.of("error", "code_expired"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, oldCode)), 401));
+
+        // Step 2: send new phone OTP and lock boundNewPhone
+        assertEquals(Map.of("status", "SENT", "expiresIn", 300, "cooldownSeconds", 60),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, "10.0.0.1")), 200));
+        verify(sender, times(2)).send(sent.capture());
+        assertEquals("phone-change-new", sent.getValue().scene());
+        assertEquals(NEW_PHONE, sent.getValue().phone());
+        String newCode = sent.getValue().code();
+
+        // Cannot switch target phone on same proof
+        assertEquals(Map.of("error", "phone_mismatch"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, "13900003333", "10.0.0.1")), 409));
+        assertEquals(Map.of("error", "phone_mismatch"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, "13900003333", newCode)), 409));
+
+        // Wrong channel / loginRef / opId rejects proof
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 403));
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", "other_login_ref", OP_ID, proofToken, NEW_PHONE, newCode)), 403));
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, "other_op_id_01", proofToken, NEW_PHONE, newCode)), 403));
+
+        // Wrong new code leaves phone unchanged, emits no event, keeps proof usable!
+        assertEquals(Map.of("error", "code_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, "000000")), 401));
+        verify(user, never()).setSingleAttribute(eq(PhoneAccounts.DEFAULT_ATTRIBUTE), anyString());
+        assertEquals(0, events.constructed().size());
+
+        // Cross-purpose: old OTP cannot confirm new phone
+        assertEquals(Map.of("error", "code_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, oldCode)), 401));
+
+        // Confirm with valid new OTP succeeds atomically
+        var confirmed = body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 200);
+        assertEquals("COMPLETED", confirmed.get("status"));
+        assertEquals(SUBJECT, confirmed.get("subject"));
+        String newRev = (String) confirmed.get("phoneRev");
+        assertNotNull(newRev);
+        assertNotEquals(dbRev, newRev);
+        verify(user).setSingleAttribute(PhoneAccounts.DEFAULT_ATTRIBUTE, NEW_PHONE);
+        verify(user).setSingleAttribute(PhoneAccounts.VERIFIED, "true");
+        verify(user).setSingleAttribute(PhoneNumberStore.REVISION, newRev);
+        verify(events.constructed().getFirst()).event(EventType.UPDATE_PROFILE);
+        verify(events.constructed().getFirst()).detail("cn_action", "phone_change");
+        verify(events.constructed().getFirst()).detail("cn_verification_method", "OLD_PHONE_SMS");
+        verify(events.constructed().getFirst()).success();
+
+        // Durable receipt is immediately readable from committed DB record and survives cache clears!
+        cache.remove("any");
+        var status = body(() -> api.operationStatus(OP_ID, SUBJECT), 200);
+        assertEquals("COMPLETED", status.get("status"));
+        assertEquals(newRev, status.get("phoneRev"));
+
+        // Duplicate operationId is rejected consistently on both old/send AND direct retry of new/confirm!
+        assertEquals(Map.of("error", "operation_already_completed"),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, "10.0.0.1")), 409));
+        assertEquals(Map.of("error", "operation_already_completed"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 409));
+
+        // Replay of consumed proof under a different operationId is rejected with 403 proof_invalid
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, "op_other_replay", proofToken, NEW_PHONE, newCode)), 403));
+    }
+
+    @Test void step2BindsTargetBeforeDispatchRetainsOnUnknownAndClearsOnNotSent() throws Exception {
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bind_01", "10.0.0.4")), 200);
+        verify(sender).send(sent.capture());
+        String proofToken = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_bind_01", sent.getValue().code())), 200).get("proofToken");
+
+        // NOT_SENT releases boundNewPhone and quota
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "rejected")).when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bind_01", proofToken, NEW_PHONE, "10.0.0.4")), 503));
+
+        // UNKNOWN keeps boundNewPhone locked so switching to another number returns 409 phone_mismatch!
+        doThrow(new IOException("timeout")).when(sender).send(any());
+        assertEquals(Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bind_01", proofToken, NEW_PHONE, "10.0.0.4")), 503));
+        assertEquals(Map.of("error", "phone_mismatch"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bind_01", proofToken, "13900003333", "10.0.0.4")), 409));
+    }
+
+    @Test void phoneStateChangedAndFlushRollbackAreFailClosed() throws Exception {
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, "10.0.0.2")), 200);
+        verify(sender).send(sent.capture());
+        String proofToken = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, sent.getValue().code())), 200).get("proofToken");
+
+        // Occupied new phone fails
+        newPhoneOccupied = true;
+        assertEquals(Map.of("error", "phone_unavailable"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, "10.0.0.2")), 409));
+        newPhoneOccupied = false;
+
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, "10.0.0.2")), 200);
+        verify(sender, times(2)).send(sent.capture());
+        String newCode = sent.getValue().code();
+
+        // Concurrent phone revision change blocks confirm
+        dbRev = "rev-changed-concurrently";
+        assertEquals(Map.of("error", "phone_state_changed"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 409));
+
+        // Restore revision, simulate DB flush failure -> rollback & zero receipt
+        dbRev = "rev-initial-01";
+        flushError = true;
+        assertThrows(IllegalStateException.class, () -> api.confirmNew(
+                new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)));
+        verify(session.getTransactionManager()).setRollbackOnly();
+        assertEquals(Map.of("error", "not_found"), body(() -> api.operationStatus(OP_ID, SUBJECT), 404));
+    }
+
+    @Test void oldPhoneUnavailableFreshPasswordReauthAndExchange() throws Exception {
+        // Passwordless user rejected with 409 password_not_configured
+        hasPassword = false;
+        assertEquals(Map.of("error", "password_not_configured"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 409));
+
+        // Public, unlisted, or non-standard-flow target client rejected
+        hasPassword = true;
+        when(browserClient.isPublicClient()).thenReturn(true);
+        assertEquals(Map.of("error", "target_client_forbidden"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 403));
+        when(browserClient.isPublicClient()).thenReturn(false);
+        config.remove("cn_account_security_target_clients");
+        when(client.isStandardFlowEnabled()).thenReturn(true);
+        when(realm.getClientByClientId("bff")).thenReturn(client);
+        assertEquals(Map.of("error", "target_client_forbidden"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "bff", "WEB", LOGIN_REF, OP_ID)), 403));
+        config.put("cn_account_security_target_clients", "other-browser");
+        assertEquals(Map.of("error", "target_client_forbidden"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 403));
+        config.put("cn_account_security_target_clients", "jwxt-web");
+        when(browserClient.isStandardFlowEnabled()).thenReturn(false);
+        assertEquals(Map.of("error", "target_client_forbidden"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 403));
+        when(browserClient.isStandardFlowEnabled()).thenReturn(true);
+
+        var prepared = body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 200);
+        String ticketId = (String) prepared.get("ticketId");
+        assertEquals("cn-phone-change-reauth:" + ticketId, prepared.get("action"));
+
+        // Exchange before verification fails
+        assertEquals(Map.of("error", "ticket_invalid"),
+                body(() -> api.exchangePasswordReauth(new AccountSecurityResource.PasswordReauthExchangeInput(
+                        SUBJECT, "WEB", LOGIN_REF, OP_ID, ticketId)), 403));
+
+        // Simulate CnPhoneChangeReauthAction committing VERIFIED result
+        var ticketStore = new ActionTicketStore(cache);
+        var ticket = ticketStore.loadActive(ticketId);
+        assertNotNull(ticket);
+        ticketStore.consume(ticketId);
+        ticketStore.saveResult(ticket, "VERIFIED", false, "");
+
+        // Wrong operationId fails
+        assertEquals(Map.of("error", "ticket_invalid"),
+                body(() -> api.exchangePasswordReauth(new AccountSecurityResource.PasswordReauthExchangeInput(
+                        SUBJECT, "WEB", LOGIN_REF, "wrong_op_id_01", ticketId)), 403));
+
+        // Valid exchange yields proofToken once
+        var exchanged = body(() -> api.exchangePasswordReauth(new AccountSecurityResource.PasswordReauthExchangeInput(
+                SUBJECT, "WEB", LOGIN_REF, OP_ID, ticketId)), 200);
+        String proofToken = (String) exchanged.get("proofToken");
+        assertNotNull(proofToken);
+
+        // Single-use exchange rejects replay
+        assertEquals(Map.of("error", "ticket_invalid"),
+                body(() -> api.exchangePasswordReauth(new AccountSecurityResource.PasswordReauthExchangeInput(
+                        SUBJECT, "WEB", LOGIN_REF, OP_ID, ticketId)), 403));
+
+        // Proof STILL requires Step 2 new phone SMS verification!
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, "10.0.0.3")), 200);
+        verify(sender).send(sent.capture());
+        var confirmed = body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(
+                SUBJECT, "WEB", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, sent.getValue().code())), 200);
+        assertEquals("COMPLETED", confirmed.get("status"));
+        verify(events.constructed().getFirst()).detail("cn_verification_method", "FRESH_PASSWORD");
+    }
+
+    @Test void passwordActionPrepareStatusAndRegistrationReadback() {
+        // Passworded user
+        var pwd = body(() -> api.preparePasswordAction(new AccountSecurityResource.PasswordActionPrepareInput(
+                SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 200);
+        String ticketId = (String) pwd.get("ticketId");
+        assertEquals("UPDATE_PASSWORD:" + ticketId, pwd.get("action"));
+        assertEquals(true, pwd.get("hasPassword"));
+        assertEquals("PENDING", body(() -> api.passwordActionStatus(ticketId), 200).get("status"));
+
+        // Passwordless user with verified phone allowed
+        hasPassword = false;
+        var setPwd = body(() -> api.preparePasswordAction(new AccountSecurityResource.PasswordActionPrepareInput(
+                SUBJECT, "jwxt-web", "APP", LOGIN_REF, "op_set_pwd_01")), 200);
+        assertEquals(false, setPwd.get("hasPassword"));
+
+        // Passwordless user without verified phone rejected
+        phoneVerified = false;
+        assertEquals(Map.of("error", "auth_factor_unavailable"),
+                body(() -> api.preparePasswordAction(new AccountSecurityResource.PasswordActionPrepareInput(
+                        SUBJECT, "jwxt-web", "APP", LOGIN_REF, "op_set_pwd_02")), 409));
+
+        // Ticket completion readback
+        var ticketStore = new ActionTicketStore(cache);
+        var ticket = ticketStore.loadActive(ticketId);
+        ticketStore.consume(ticketId);
+        ticketStore.saveResult(ticket, "COMPLETED", true, "");
+        var status = body(() -> api.passwordActionStatus(ticketId), 200);
+        assertEquals("COMPLETED", status.get("status"));
+        assertEquals(true, status.get("logoutOtherSessions"));
+        assertEquals(SUBJECT, status.get("subject"));
+
+        // Registration reference readback
+        String regRef = "reg_" + "a".repeat(32);
+        when(session.users().getUserByUsername(realm, regRef)).thenReturn(user);
+        assertEquals(Map.of("subject", SUBJECT), body(() -> api.registration(regRef), 200));
+        assertEquals(Map.of("error", "not_found"), body(() -> api.registration("reg_" + "b".repeat(32)), 404));
+        assertEquals(Map.of("error", "registration_ref_invalid"), body(() -> api.registration("bad"), 400));
+    }
+
+    @Test void phoneHourLimitIsEnforcedAcrossOwnPhoneAndAccountSecurityEndpoints() throws Exception {
+        config.put("cn_sms_send_cooldown_seconds", "1");
+        config.put("cn_sms_max_sends_per_phone_hour", "2");
+        config.put("cn_own_phone_clients", "jwxt-web");
+
+        // Send #1 via AccountSecurityResource (to OLD_PHONE)
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_cross_1", "10.0.0.1")), 200);
+        clock.advance(2);
+
+        // Send #2 via OwnPhoneResource for the same phone (uses remoteAddr as source)
+        var ownApi = new OwnPhoneResource(session);
+        when(session.getContext().getConnection().getRemoteAddr()).thenReturn("10.0.0.2");
+        var humanToken = new AccessToken();
+        humanToken.subject(SUBJECT);
+        humanToken.issuedFor("jwxt-web");
+        auth = new AuthResult(user, null, humanToken, browserClient);
+        var cap = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
+                new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
+        // Directly seed known captcha answer for OwnPhoneResource
+        String challengeId = cap.challengeId();
+        String capKey = LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, challengeId);
+        cache.put(capKey, 180, Map.of("hash", LocalCaptchaService.digest(challengeId, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        body(() -> ownApi.send(new OwnPhoneResource.Input(OLD_PHONE, challengeId, "ABCDE", null, null)), 200);
+        clock.advance(2);
+
+        // Send #3 back on AccountSecurityResource hits realm-wide phone_hour limit!
+        auth = new AuthResult(service, null, token, client);
+        var limited = body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_cross_2", "10.0.0.3")), 429);
+        assertEquals("rate_limited", limited.get("error"));
+        assertEquals("phone_hour", limited.get("limitScope"));
+    }
+
+    @Test void quotaNotSentReleasesAndUnknownRetainsOnPhoneChangeSend() throws Exception {
+        config.put("cn_sms_max_sends_per_ip", "1");
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "refused"))
+                .doThrow(new IOException("timeout"))
+                .when(sender).send(any());
+        // NOT_SENT releases quota
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, "10.0.0.9")), 503));
+        // Next request is admitted because NOT_SENT released quota, then UNKNOWN retains quota
+        assertEquals(Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, "10.0.0.9")), 503));
+        // Third request is rate-limited
+        var limited = body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, OP_ID, "10.0.0.9")), 429);
+        assertEquals("rate_limited", limited.get("error"));
+        assertEquals("phone_cooldown", limited.get("limitScope"));
+    }
+
+    @Test void invalidEndpointUriReturnsNotSentWithoutConsumingQuotaAcrossSendEndpoints() throws Exception {
+        config.put("cn_sms_max_sends_per_ip", "1");
+        config.put("cn_own_phone_clients", "jwxt-web");
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+
+        // AccountSecurityResource.sendOld returns 503 NOT_SENT without consuming quota
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", "10.0.0.88")), 503));
+
+        // OwnPhoneResource.send returns 503 NOT_SENT without consuming quota
+        var ownApi = new OwnPhoneResource(session);
+        when(session.getContext().getConnection().getRemoteAddr()).thenReturn("10.0.0.88");
+        var humanToken = new AccessToken();
+        humanToken.subject(SUBJECT);
+        humanToken.issuedFor("jwxt-web");
+        auth = new AuthResult(user, null, humanToken, browserClient);
+        var cap = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
+                new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
+        String cid = cap.challengeId();
+        cache.put(LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, cid), 180,
+                Map.of("hash", LocalCaptchaService.digest(cid, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> ownApi.send(new OwnPhoneResource.Input(OLD_PHONE, cid, "ABCDE", null, null)), 503));
+
+        // Restore valid sender and verify quota was NOT consumed by either pre-send endpoint failure
+        auth = new AuthResult(service, null, token, client);
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", "10.0.0.88")), 200);
+        verify(sender).send(sent.capture());
+        String proofToken = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", sent.getValue().code())), 200).get("proofToken");
+
+        // AccountSecurityResource.sendNew with invalid endpoint returns 503 NOT_SENT without binding target phone
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", proofToken, NEW_PHONE, "10.0.0.89")), 503));
+        // Proof remains unbound so a different new phone succeeds once sender endpoint is fixed
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_bad_ep", proofToken, "13900001997", "10.0.0.89")), 200);
+    }
+}

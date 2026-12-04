@@ -8,10 +8,10 @@ final class SmsSenders {
         String provider = settings.get("provider", "disabled");
         return switch (provider) {
             case "aliyun" -> new AliyunSmsSender(
-                    URI.create(settings.get("endpoint", "https://dysmsapi.aliyuncs.com/")),
+                    parseEndpoint(settings.get("endpoint", "https://dysmsapi.aliyuncs.com/")),
                     settings.required("accessKeyId"), settings.required("accessKeySecret"),
                     settings.required("signName"), settings.required("templateCode"));
-            case "webhook" -> new WebhookSmsSender(URI.create(settings.required("endpoint")), settings.required("webhookSecret"));
+            case "webhook" -> new WebhookSmsSender(parseEndpoint(settings.required("endpoint")), settings.required("webhookSecret"));
             case "disabled" -> throw new IllegalArgumentException("SMS delivery disabled");
             default -> ServiceLoader.load(SmsSenderFactory.class, SmsSenders.class.getClassLoader()).stream()
                     .map(ServiceLoader.Provider::get)
@@ -19,6 +19,14 @@ final class SmsSenders {
                     .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown SMS sender"))
                     .create(name -> settings.get(name, null));
         };
+    }
+
+    private static URI parseEndpoint(String raw) {
+        try {
+            return URI.create(raw);
+        } catch (IllegalArgumentException e) {
+            throw new HttpTransport.InvalidEndpointException("Invalid SMS endpoint URI");
+        }
     }
 
     private SmsSenders() {}

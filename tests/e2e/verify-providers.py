@@ -24,7 +24,7 @@ for module in ("spi", "theme"):
                 raise SystemExit("Unexpected Keycloak theme registration")
             login = "theme/keycloak-cn/login/"
             pages = {p[len(login):] for p in jar.namelist() if p.startswith(login) and p.endswith(".ftl")}
-            required = {"cn-phone-login.ftl", "cn-local-captcha.ftl", "login.ftl", "login-reset-password.ftl",
+            required = {"cn-phone-login.ftl", "cn-phone-consent.ftl", "cn-local-captcha.ftl", "login.ftl", "login-reset-password.ftl",
                         "terms.ftl", "login-verify-email.ftl", "login-otp.ftl", "login-oid4vp.ftl", "oid4vc-credential-offer.ftl"}
             if len(pages) < 40 or not required <= pages:
                 raise SystemExit("Missing login pages: " + str(required - pages))

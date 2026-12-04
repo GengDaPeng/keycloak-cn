@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
@@ -20,9 +21,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.component.ComponentModel;
 import org.keycloak.events.EventBuilder;
 import org.keycloak.events.EventType;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserProvider;
 import org.keycloak.representations.AccessToken;
@@ -65,6 +68,8 @@ class AppAuthResourceTest {
     @BeforeEach void setup() {
         when(session.users()).thenReturn(mock(UserProvider.class));
         when(session.singleUseObjects()).thenReturn(cache);
+        when(session.getKeycloakSessionFactory()).thenReturn(null);
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
         when(session.getContext().getRealm()).thenReturn(realm);
         when(realm.getId()).thenReturn("realm");
         when(realm.isEnabled()).thenReturn(true);
@@ -281,11 +286,110 @@ class AppAuthResourceTest {
         config.put("cn_sms_max_sends_per_ip", "1");
         var previous = install(300);
         doThrow(new IOException()).when(sender).send(any());
-        error(() -> send(PHONE, "one", null, null), 503, "unavailable");
+        assertEquals(Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"),
+                call(() -> send(PHONE, "one", null, null), 503).getEntity());
         assertEquals(PhoneOtp.encode(previous), cache.get(KEY));
         assertEquals(PhoneOtp.Result.SUCCESS, new PhoneOtp(cache).verify(previous, PHONE, CODE, false));
-        error(() -> send(PHONE, "two", null, null), 429, "rate_limited");
-        error(() -> send("13900001801", "one", null, null), 429, "rate_limited");
+        @SuppressWarnings("unchecked")
+        var phoneLimited = (Map<String, Object>) call(() -> send(PHONE, "two", null, null), 429).getEntity();
+        assertEquals("rate_limited", phoneLimited.get("error"));
+        assertEquals("phone_cooldown", phoneLimited.get("limitScope"));
+        @SuppressWarnings("unchecked")
+        var sourceLimited = (Map<String, Object>) call(() -> send("13900001801", "one", null, null), 429).getEntity();
+        assertEquals("rate_limited", sourceLimited.get("error"));
+        assertEquals("source_window", sourceLimited.get("limitScope"));
+    }
+
+    @Test void notSentFailureReleasesQuotaWhileUnknownRetainsQuota() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_max_sends_per_ip", "1");
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "gateway rejected"))
+                .doNothing()
+                .when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "campus-nat", null, null), 503).getEntity());
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+    }
+
+    @Test void invalidEndpointUriReturnsNotSentWithoutConsumingQuota() {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_max_sends_per_ip", "1");
+        senders.when(() -> SmsSenders.create(any()))
+                .thenThrow(new HttpTransport.InvalidEndpointException("Expected a secure HTTP endpoint"));
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "campus-nat", null, null), 503).getEntity());
+        senders.when(() -> SmsSenders.create(any())).thenReturn(sender);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+    }
+
+    @Test void notSentExhaustedCasRefundsAsynchronouslyViaProductionCaller() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_send_cooldown_seconds", "1");
+        config.put("cn_sms_max_sends_per_ip", "2");
+        var forcedReplaceFailures = new AtomicInteger(0);
+        class FlakyStore implements SingleUseObjectProvider, PhoneOtp.QuotaStore {
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public void put(String k, long s, Map<String, String> v) { cache.put(k, s, v); }
+            @Override public Map<String, String> get(String k) { return cache.get(k); }
+            @Override public Map<String, String> remove(String k) { return cache.remove(k); }
+            @Override public boolean replace(String k, Map<String, String> v) { return cache.replace(k, v); }
+            @Override public boolean putIfAbsent(String k, long s) { return cache.putIfAbsent(k, s); }
+            @Override public boolean contains(String k) { return cache.contains(k); }
+            @Override public void close() {}
+            @Override public boolean putIfAbsent(String k, Map<String, String> v, long ttl) { return cache.putIfAbsent(k, v, ttl); }
+            @Override public boolean replace(String k, Map<String, String> expected, Map<String, String> next, long ttl) {
+                if (forcedReplaceFailures.get() > 0 && forcedReplaceFailures.decrementAndGet() >= 0) return false;
+                return cache.replace(k, expected, next, ttl);
+            }
+            @Override public boolean remove(String k, Map<String, String> expected) { return cache.remove(k, expected); }
+        }
+        when(session.singleUseObjects()).thenReturn(new FlakyStore());
+
+        // Fill slot 1/2 so releasing slot 2/2 requires CAS replace on the shared source key.
+        call(() -> send("13900001801", "campus-async", null, null), 200);
+        doAnswer(inv -> {
+            forcedReplaceFailures.set(500);
+            throw new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "gateway rejected");
+        }).when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send("13900001802", "campus-async", null, null), 503).getEntity());
+
+        // Clear contention and restore sender without any manual release call; async retry must reclaim slot 2/2!
+        forcedReplaceFailures.set(0);
+        doNothing().when(sender).send(any());
+        int status = 429;
+        long deadline = System.currentTimeMillis() + 3000L;
+        while (System.currentTimeMillis() < deadline) {
+            status = send("13900001803", "campus-async", null, null).getStatus();
+            if (status == 200) break;
+            Thread.sleep(25);
+        }
+        assertEquals(200, status);
+    }
+
+    @Test void phoneHourAndDayLimitsDoNotConsumeSharedSourceSlots() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_send_cooldown_seconds", "1");
+        config.put("cn_sms_max_sends_per_phone_hour", "2");
+        config.put("cn_sms_max_sends_per_phone_day", "3");
+        config.put("cn_sms_max_sends_per_ip", "3");
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        @SuppressWarnings("unchecked")
+        var hourly = (Map<String, Object>) call(() -> send(PHONE, "campus-nat", null, null), 429).getEntity();
+        assertEquals("rate_limited", hourly.get("error"));
+        assertEquals("phone_hour", hourly.get("limitScope"));
+        // Different phone behind same campus NAT IP must still succeed!
+        call(() -> send("13900001802", "campus-nat", null, null), 200);
+        clock.advance(3601);
+        call(() -> send(PHONE, "campus-nat", null, null), 200);
+        clock.advance(2);
+        @SuppressWarnings("unchecked")
+        var daily = (Map<String, Object>) call(() -> send(PHONE, "campus-nat", null, null), 429).getEntity();
+        assertEquals("rate_limited", daily.get("error"));
+        assertEquals("phone_day", daily.get("limitScope"));
     }
 
     @Test void otpFailuresAndRegistrationDisabled() {

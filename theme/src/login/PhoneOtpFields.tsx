@@ -9,13 +9,14 @@ import type { Page } from "./KcContext";
 
 export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<"login.ftl" | "cn-phone-login.ftl">
     & { action: CaptchaAction; initialNotice?: ReactNode }) {
-    const { cnPhone = "", cnCooldownSeconds = 0 } = kcContext;
+    const { cnPhone = "", cnFixedPhoneMasked = "", cnExternalConsent = false, cnCooldownSeconds = 0 } = kcContext;
+    const fixedPhone = Boolean(cnFixedPhoneMasked);
     const { msg } = i18n;
     const phoneError = action.fieldError("phone");
     const captchaError = action.fieldError("captcha");
     const otpError = action.fieldError("otp");
     const consentError = action.fieldError("confirmRegistration");
-    const [phone, setPhone] = useState(cnPhone);
+    const [phone, setPhone] = useState(fixedPhone ? cnFixedPhoneMasked : cnPhone);
     const [seconds, setSeconds] = useState(cnCooldownSeconds);
     useEffect(() => {
         const duration = action.result?.cooldownSeconds ?? cnCooldownSeconds;
@@ -29,7 +30,7 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
         }, 500);
         return () => clearInterval(timer);
     }, [cnCooldownSeconds, action.result]);
-    const cooling = phone.trim().replace(/^\+86/, "") === (action.result?.phone ?? cnPhone) && seconds > 0;
+    const cooling = (fixedPhone || phone.trim().replace(/^\+86/, "") === (action.result?.phone ?? cnPhone)) && seconds > 0;
     return (
         <form id="cn-phone-login" className="flex flex-col gap-6" action={action.loginAction} method="post">
             <input type="hidden" name="cnAuthMethod" value="sms" />
@@ -37,23 +38,34 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
             <FieldGroup>
                 <Field data-invalid={!!phoneError || undefined}>
                     <FieldLabel htmlFor="phone">{msg("cnPhoneLabel")}</FieldLabel>
-                    <Input
-                        id="phone"
-                        name="phone"
-                        type="tel"
-                        autoComplete="tel-national"
-                        maxLength={16}
-                        value={phone}
-                        dir="ltr"
-                        required
-                        aria-invalid={!!phoneError}
-                        aria-describedby={phoneError ? "input-error-phone" : undefined}
-                        onChange={(event) => {
-                            setPhone(event.target.value);
-                            action.clearFieldError("phone");
-                        }}
-                        placeholder={i18n.msgStr("cnPhonePlaceholder")}
-                    />
+                    {fixedPhone ? (
+                        <Input
+                            id="phone"
+                            type="text"
+                            value={cnFixedPhoneMasked}
+                            dir="ltr"
+                            readOnly
+                            className="bg-muted text-muted-foreground"
+                        />
+                    ) : (
+                        <Input
+                            id="phone"
+                            name="phone"
+                            type="tel"
+                            autoComplete="tel-national"
+                            maxLength={16}
+                            value={phone}
+                            dir="ltr"
+                            required
+                            aria-invalid={!!phoneError}
+                            aria-describedby={phoneError ? "input-error-phone" : undefined}
+                            onChange={(event) => {
+                                setPhone(event.target.value);
+                                action.clearFieldError("phone");
+                            }}
+                            placeholder={i18n.msgStr("cnPhonePlaceholder")}
+                        />
+                    )}
                     <FieldError id="input-error-phone">{phoneError}</FieldError>
                 </Field>
                 <CaptchaField action={action} i18n={i18n} error={captchaError} />
@@ -85,7 +97,7 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
                     </div>
                     <FieldError id="input-error-otp">{otpError}</FieldError>
                 </Field>
-                {kcContext.cnAllowRegistration && (
+                {kcContext.cnAllowRegistration && !cnExternalConsent && !fixedPhone && (
                     <Field data-invalid={!!consentError || undefined}>
                         <div className="flex items-center gap-3">
                             <Checkbox
@@ -104,7 +116,7 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
                 )}
                 <Field>
                     <Button type="submit" name="intent" value="login" disabled={action.busy}>
-                        {msg("doLogIn")}
+                        {fixedPhone ? msg("doContinue") : msg("doLogIn")}
                     </Button>
                 </Field>
             </FieldGroup>

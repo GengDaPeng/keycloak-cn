@@ -2,9 +2,13 @@ package io.github.gengdapeng.keycloakcn;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -19,6 +23,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
+import javax.net.ssl.SSLHandshakeException;
 import org.keycloak.util.JsonSerialization;
 
 final class HttpTransport {
@@ -30,6 +35,12 @@ final class HttpTransport {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    static final class InvalidEndpointException extends IllegalArgumentException {
+        InvalidEndpointException(String message) {
+            super(message);
+        }
+    }
+
     static HttpRequest.Builder request(URI uri) {
         return HttpRequest.newBuilder(endpoint(uri, Boolean.parseBoolean(System.getenv("KC_CN_ALLOW_INSECURE_HTTP"))))
                 .timeout(Duration.ofSeconds(TIMEOUT_SECONDS));
@@ -39,7 +50,7 @@ final class HttpTransport {
         if (!uri.isAbsolute() || uri.getHost() == null || uri.getUserInfo() != null
                 || uri.getFragment() != null
                 || !((allowInsecureHttp && uri.getScheme().equalsIgnoreCase("http")) || uri.getScheme().equalsIgnoreCase("https"))) {
-            throw new IllegalArgumentException("Expected a secure HTTP endpoint");
+            throw new InvalidEndpointException("Expected a secure HTTP endpoint");
         }
         return uri;
     }
@@ -59,22 +70,45 @@ final class HttpTransport {
             var response = pending.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             int status = response.statusCode();
             if (readJson ? status != 200 : status < 200 || status >= 300) {
-                throw new IOException("Unexpected upstream HTTP status");
+                // Only unambiguous pre-dispatch client rejections (4xx except 408 timeout) and 501 are NOT_SENT.
+                // 408, 500, 502, 503, 504 may occur after upstream dispatch and must be treated as UNKNOWN.
+                var outcome = (status >= 400 && status < 500 && status != 408) || status == 501
+                        ? SmsDeliveryException.Outcome.NOT_SENT
+                        : SmsDeliveryException.Outcome.UNKNOWN;
+                throw new SmsDeliveryException(outcome, "Unexpected upstream HTTP status");
             }
             if (!readJson) return null;
             JsonNode json = JsonSerialization.mapper.readTree(response.body());
-            if (json == null || !json.isObject()) throw new IOException("Expected a JSON object");
+            if (json == null || !json.isObject()) {
+                throw new SmsDeliveryException(SmsDeliveryException.Outcome.UNKNOWN, "Expected a JSON object");
+            }
             return json;
         } catch (InterruptedException e) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
-            throw new IOException("Upstream request interrupted");
+            throw new SmsDeliveryException(SmsDeliveryException.Outcome.UNKNOWN, "Upstream request interrupted", e);
         } catch (TimeoutException e) {
             pending.cancel(true);
-            throw new IOException("Upstream response timed out");
+            throw new SmsDeliveryException(SmsDeliveryException.Outcome.UNKNOWN, "Upstream response timed out", e);
         } catch (ExecutionException e) {
-            throw new IOException("Upstream request failed");
+            var outcome = isPreSendFailure(e.getCause())
+                    ? SmsDeliveryException.Outcome.NOT_SENT
+                    : SmsDeliveryException.Outcome.UNKNOWN;
+            throw new SmsDeliveryException(outcome, "Upstream request failed", e.getCause());
         }
+    }
+
+    private static boolean isPreSendFailure(Throwable cause) {
+        for (Throwable current = cause; current != null; current = current.getCause()) {
+            if (current instanceof ConnectException
+                    || current instanceof UnknownHostException
+                    || current instanceof NoRouteToHostException
+                    || current instanceof HttpConnectTimeoutException
+                    || current instanceof SSLHandshakeException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {

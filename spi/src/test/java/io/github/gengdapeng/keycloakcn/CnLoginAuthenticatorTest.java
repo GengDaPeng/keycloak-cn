@@ -23,14 +23,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.common.Profile;
+import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.executors.ExecutorsProvider;
 import org.keycloak.forms.login.LoginFormsProvider;
+import org.keycloak.models.ClientModel;
+import org.keycloak.models.Constants;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakTransaction;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.credential.PasswordCredentialModel;
+import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.representations.userprofile.config.UPConfig;
 import org.keycloak.userprofile.UserProfileProvider;
 
@@ -58,6 +63,7 @@ class CnLoginAuthenticatorTest {
         when(context.getHttpRequest().getDecodedFormParameters()).thenReturn(post);
         when(session.getContext().getRealm()).thenReturn(null);
         when(session.singleUseObjects()).thenReturn(new TestState());
+        doReturn(null).when(session).getProvider(InfinispanConnectionProvider.class);
         doReturn(mock(PasswordHashProvider.class)).when(session).getProvider(PasswordHashProvider.class);
         var profile = mock(UserProfileProvider.class);
         doReturn(profile).when(session).getProvider(UserProfileProvider.class);
@@ -74,6 +80,7 @@ class CnLoginAuthenticatorTest {
         when(session.users().searchForUserByUserAttributeStream(realm, "phone_number", PHONE)).thenAnswer(call -> Stream.of(owner));
         when(session.users().getUserByUsername(realm, "demo")).thenReturn(owner);
         when(session.users().getUserByEmail(realm, "demo@example.test")).thenReturn(owner);
+        when(owner.credentialManager().isConfiguredFor(PasswordCredentialModel.TYPE)).thenReturn(true);
         when(owner.credentialManager().isValid(any(CredentialInput.class))).thenAnswer(call ->
                 "correct".equals(call.<CredentialInput>getArgument(0).getChallengeResponse()));
     }
@@ -344,6 +351,64 @@ class CnLoginAuthenticatorTest {
         verify(context).failureChallenge(AuthenticationFlowError.INVALID_CREDENTIALS, response);
     }
 
+    @Test void passwordlessBoundUserReauthenticatesViaFixedPhoneSms() {
+        when(session.getContext().getRealm()).thenReturn(realm);
+        when(owner.getId()).thenReturn("user-nopass");
+        when(owner.credentialManager().isConfiguredFor(PasswordCredentialModel.TYPE)).thenReturn(false);
+        when(context.getUser()).thenReturn(owner);
+        notes.put(USER_SET_BEFORE_USERNAME_PASSWORD_AUTH, "true");
+        new CnLoginAuthenticatorFactory().create(session).authenticate(context);
+        verify(form).setAttribute("cnSmsTabEnabled", true);
+        verify(form).setAttribute("cnPasswordDisabled", true);
+        verify(form).setAttribute("cnActiveTab", "sms");
+        verify(form).setAttribute("cnFixedPhoneMasked", "139****1001");
+    }
+
+    @Test void ssoSubjectMismatchBlocksActionTicketBeforeRenderingForm() {
+        when(session.getKeycloakSessionFactory()).thenReturn(null);
+        var auth = context.getAuthenticationSession();
+        var client = mock(ClientModel.class);
+        when(client.getClientId()).thenReturn("jwxt-web");
+        when(auth.getClient()).thenReturn(client);
+        when(realm.getId()).thenReturn("realm-1");
+        when(owner.getId()).thenReturn("user-b");
+        when(context.getUser()).thenReturn(owner);
+
+        var store = new ActionTicketStore(session.singleUseObjects());
+        var ticket = store.issue(ActionTicketStore.Kind.PASSWORD_ACTION, "realm-1", "bff", "jwxt-web",
+                "user-a", "WEB", "login-ref-1", "op-pwd-1", "", "", true, 300);
+        when(auth.getClientNote(Constants.KC_ACTION)).thenReturn(UserModel.RequiredAction.UPDATE_PASSWORD.name());
+        when(auth.getClientNote(Constants.KC_ACTION_PARAMETER)).thenReturn(ticket.ticketId());
+        notes.put(AuthenticationManager.PASSWORD_VALIDATED, "true");
+
+        new CnLoginAuthenticatorFactory().create(session).authenticate(context);
+        assertNull(notes.get(AuthenticationManager.PASSWORD_VALIDATED));
+        verify(form).setAttribute("cnAccountMismatch", true);
+        verify(form).setAttribute("cnPasswordDisabled", true);
+        verify(form).setError("cnAccountMismatch");
+        verify(context).failureChallenge(AuthenticationFlowError.INVALID_USER, response);
+        assertNull(store.loadActive(ticket.ticketId()));
+        assertEquals("subject_mismatch", store.loadResult(ticket.ticketId()).reason());
+    }
+
+    @Test void phoneChangeReauthForcesPasswordOnlyTab() {
+        when(session.getContext().getRealm()).thenReturn(realm);
+        var auth = context.getAuthenticationSession();
+        var client = mock(ClientModel.class);
+        when(client.getClientId()).thenReturn("jwxt-web");
+        when(auth.getClient()).thenReturn(client);
+        when(realm.getId()).thenReturn("realm-1");
+        var store = new ActionTicketStore(session.singleUseObjects());
+        var ticket = store.issue(ActionTicketStore.Kind.PHONE_CHANGE_PASSWORD_REAUTH, "realm-1", "bff", "jwxt-web",
+                "user-a", "WEB", "login-ref-1", "op-chg-1", PHONE, "rev-1", true, 300);
+        when(auth.getClientNote(Constants.KC_ACTION)).thenReturn(CnPhoneChangeReauthAction.ID);
+        when(auth.getClientNote(Constants.KC_ACTION_PARAMETER)).thenReturn(ticket.ticketId());
+
+        new CnLoginAuthenticatorFactory().create(session).authenticate(context);
+        verify(form).setAttribute("cnSmsTabEnabled", false);
+        verify(form).setAttribute("cnActiveTab", "password");
+    }
+
     @Test void combinedFactoryKeepsAllSmsSecretsAndConfiguration() {
         var shared = new PhoneOtpAuthenticator().getConfigProperties();
         var combined = new CnLoginAuthenticatorFactory().getConfigProperties();
@@ -352,7 +417,7 @@ class CnLoginAuthenticatorTest {
             var copy = combined.stream().filter(p -> p.getName().equals(property.getName())).findFirst().orElseThrow();
             assertEquals(property.isSecret(), copy.isSecret());
         }
-        for (String key : List.of("accessKeyId", "accessKeySecret", "aliyunAccessKeySecret", "webhookSecret")) {
+        for (String key : List.of("accessKeyId", "accessKeySecret", "aliyunAccessKeySecret", "webhookSecret", "consentSecret")) {
             assertTrue(combined.stream().anyMatch(p -> p.getName().equals(key) && p.isSecret()));
         }
         var key = "loginIdentifierMode";

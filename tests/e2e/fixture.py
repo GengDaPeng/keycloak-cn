@@ -28,6 +28,11 @@ for username, phone, temporary in [
     ("app-member", "13900001701", False),
     ("app-inactive", "13900001702", False),
     ("app-unverified", "13900001703", False),
+    ("sms-nopass", "13900001888", False),
+    ("sms-nopass-sso", "13900001889", False),
+    ("sms-nopass-race", "13900001892", False),
+    ("sec-member", "13900001890", False),
+    ("sec-existing", "13900001891", False),
     ("viewer", "13900001014", False),
     ("duplicate-one", "13900001006", False),
     ("duplicate-two", "13900001006", False),
@@ -37,7 +42,7 @@ for username, phone, temporary in [
         "requiredActions": ["UPDATE_PASSWORD"] if temporary else [],
         "email": f"{username}@example.test",
         "attributes": {"phone_number": [phone], "phone_number_verified": ["false" if username in {"unverified", "app-unverified"} else "true"]},
-        "credentials": [{"type": "password", "value": password, "temporary": temporary}],
+        "credentials": [] if username.startswith("sms-nopass") else [{"type": "password", "value": password, "temporary": temporary}],
     })
 
 viewer = next(user for user in realm["users"] if user["username"] == "viewer")
@@ -53,6 +58,8 @@ realm["attributes"] = {
     "cn_sms_sign_name": "本地 E2E + 品牌",
     "cn_sms_template_code": "SMS_E2E",
     "cn_app_auth_clients": "app-bff, app-bff-peer, app-no-aud",
+    "cn_account_security_clients": "app-bff",
+    "cn_account_security_target_clients": "jwxt-browser",
     "cn_own_phone_clients": "cn-e2e",
     "cn_own_phone_audience": "cn-own-phone",
 }
@@ -127,11 +134,27 @@ for client in ("app-bff", "app-bff-peer", "app-forbidden", "app-no-aud"):
         "standardFlowEnabled": False, "directAccessGrantsEnabled": client == "app-bff",
     }
     if client != "app-no-aud":
-        item["protocolMappers"] = [{
-            "name": "App auth audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
-            "config": {"included.custom.audience": "cn-app-auth", "access.token.claim": "true", "id.token.claim": "false"},
-        }]
+        item["protocolMappers"] = [
+            {
+                "name": "App auth audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+                "config": {"included.custom.audience": "cn-app-auth", "access.token.claim": "true", "id.token.claim": "false"},
+            },
+            {
+                "name": "Account security audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+                "config": {"included.custom.audience": "cn-account-security", "access.token.claim": "true", "id.token.claim": "false"},
+            },
+        ]
     realm["clients"].append(item)
     realm["users"].append({"username": "service-account-" + client, "enabled": True, "serviceAccountClientId": client})
+
+# Confidential authorization-code browser client for ticketed platform security actions (design §3.4).
+realm["clients"].append({
+    "clientId": "jwxt-browser", "enabled": True, "publicClient": False, "protocol": "openid-connect",
+    "clientAuthenticatorType": "client-secret",
+    "secret": hmac.digest(os.environ["E2E_FIXTURE"].encode(), b"jwxt-browser", "sha256").hex(),
+    "standardFlowEnabled": True, "directAccessGrantsEnabled": False, "serviceAccountsEnabled": False,
+    "redirectUris": [origin + "/app"], "baseUrl": origin + "/app",
+    "attributes": {"pkce.code.challenge.method": "S256", "id.token.signed.response.alg": "RS256"},
+})
 
 Path(sys.argv[1]).write_text(json.dumps(realm, ensure_ascii=False), encoding="utf-8")

@@ -12,7 +12,7 @@ public final class WebhookSmsSender implements SmsSender {
     private final String secret;
 
     public WebhookSmsSender(URI endpoint, String secret) {
-        this.endpoint = endpoint;
+        this.endpoint = HttpTransport.endpoint(endpoint, Boolean.parseBoolean(System.getenv("KC_CN_ALLOW_INSECURE_HTTP")));
         this.secret = secret;
     }
 

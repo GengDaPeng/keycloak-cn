@@ -1,3 +1,4 @@
 io.github.gengdapeng.keycloakcn.BrandingResource$Factory
 io.github.gengdapeng.keycloakcn.OwnPhoneResource$Factory
 io.github.gengdapeng.keycloakcn.AppAuthResource$Factory
+io.github.gengdapeng.keycloakcn.AccountSecurityResource$Factory
