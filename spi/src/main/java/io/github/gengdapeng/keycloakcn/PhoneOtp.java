@@ -525,7 +525,12 @@ final class PhoneOtp {
                 }
             }
             if (active >= maximum) return null;
-            boolean useRolling = maximum <= EXACT_SOURCE_LIMIT && rollingCount < EXACT_SOURCE_LIMIT;
+            boolean useRolling = maximum <= EXACT_SOURCE_LIMIT;
+            if (useRolling && rollingCount >= EXACT_SOURCE_LIMIT) {
+                if (!evictOldestExpiredRolling(next, now, myCutoff)) {
+                    useRolling = false;
+                }
+            }
             if (useRolling) {
                 next.put(rollingKey, Long.toString(now));
             } else {
@@ -566,30 +571,22 @@ final class PhoneOtp {
 
     /**
      * Retains full 24h source history regardless of any caller's shorter window.
-     * Buckets store actual max send timestamp ('count:maxTs') so compaction NEVER extends expiry past the latest
-     * real send in the bucket and NEVER drops a partially active bucket early.
-     * Exact rolling entries ('r:', capped at 64) are kept untouched for at least 10 minutes (far beyond HTTP timeout)
-     * before aging into buckets, freeing rolling slots for subsequent multi-hour low-volume windows.
+     * Exact rolling entries ('r:', capped at 64) stay individual timestamps until expired after 24h, or until
+     * a low-volume admission explicitly evicts the single oldest entry that is both past the caller's window and
+     * older than 10 minutes (far beyond HTTP timeout), preventing staggered sends from merging prematurely.
+     * Bucket entries ('b:') store actual max send timestamp ('count:maxTs') and compact strictly after their
+     * enclosing bucket leaves shorter windows (1s -> 60s -> 3600s), keeping total map size strictly O(1).
      */
     private static Map<String, String> pruneAndCompactSource(Map<String, String> source, long now) {
         long dayCutoff = now - MAX_SOURCE_WINDOW_SECONDS;
         long shortCutoff = now - SHORT_WINDOW_THRESHOLD_SECONDS;
-        long rollingCompactCutoff = now - ROLLING_COMPACT_AGE_SECONDS;
         long hourCutoff = now - COARSE_BUCKET_SECONDS;
         var active = new HashMap<String, String>(source.size() + 2);
         for (var entry : source.entrySet()) {
             String k = entry.getKey();
             String v = entry.getValue();
             if (k.startsWith("r:")) {
-                long sentAt = parseLong(v, Long.MIN_VALUE);
-                if (sentAt <= dayCutoff) continue;
-                if (coarseBucketEnd(sentAt) <= hourCutoff) {
-                    addBucketCount(active, coarseBucketKey(sentAt), 1, sentAt);
-                } else if (sentAt <= rollingCompactCutoff) {
-                    addBucketCount(active, fineBucketKey(sentAt), 1, sentAt);
-                } else {
-                    active.put(k, v);
-                }
+                if (parseLong(v, Long.MIN_VALUE) > dayCutoff) active.put(k, v);
             } else if (k.startsWith("b:")) {
                 long step = parseBucketStep(k);
                 long start = parseBucketStart(k);
@@ -606,6 +603,29 @@ final class PhoneOtp {
             }
         }
         return active;
+    }
+
+    private static boolean evictOldestExpiredRolling(Map<String, String> entries, long now, long callerCutoff) {
+        long maxEvictTs = Math.min(callerCutoff, now - ROLLING_COMPACT_AGE_SECONDS);
+        String oldestKey = null;
+        long oldestTs = Long.MAX_VALUE;
+        for (var entry : entries.entrySet()) {
+            String k = entry.getKey();
+            if (!k.startsWith("r:")) continue;
+            long sentAt = parseLong(entry.getValue(), Long.MIN_VALUE);
+            if (sentAt != Long.MIN_VALUE && sentAt <= maxEvictTs && sentAt < oldestTs) {
+                oldestTs = sentAt;
+                oldestKey = k;
+            }
+        }
+        if (oldestKey == null) return false;
+        entries.remove(oldestKey);
+        long hourCutoff = now - COARSE_BUCKET_SECONDS;
+        String targetBucket = coarseBucketEnd(oldestTs) <= hourCutoff
+                ? coarseBucketKey(oldestTs)
+                : fineBucketKey(oldestTs);
+        addBucketCount(entries, targetBucket, 1, oldestTs);
+        return true;
     }
 
     private static String bucketKey(int step, long start) {

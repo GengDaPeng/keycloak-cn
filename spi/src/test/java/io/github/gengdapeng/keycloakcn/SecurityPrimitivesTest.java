@@ -471,6 +471,29 @@ class SecurityPrimitivesTest {
             }
             clock.advance(7201);
         }
+
+        // Staggered 64/7200s: 63 sends at t=0 + 1 send at t=1800 -> at t=7200 all 63 reopen immediately, 64th waits until t=9000!
+        String staggeredIp = "203.0.113.42";
+        for (int i = 0; i < 63; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("1307%07d", i), staggeredIp, batch64Per2h));
+        }
+        clock.advance(1800);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13070000063", staggeredIp, batch64Per2h));
+        clock.advance(5400); // total +7200s from first 63 sends
+        for (int i = 0; i < 63; i++) {
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                    otp.reserveQuota("realm-a", String.format("1308%07d", i), staggeredIp, batch64Per2h));
+        }
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13080000063", staggeredIp, batch64Per2h));
+        clock.advance(1799); // +8999s -> the t=1800 send still has 1s remaining!
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm-a", "13080000064", staggeredIp, batch64Per2h));
+        clock.advance(1); // +9000s -> the t=1800 send expires at the exact second!
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm-a", "13080000065", staggeredIp, batch64Per2h));
     }
 
     @Test
