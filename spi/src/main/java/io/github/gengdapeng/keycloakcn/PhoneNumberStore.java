@@ -3,6 +3,7 @@ package io.github.gengdapeng.keycloakcn;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -12,6 +13,8 @@ import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.UserModel;
+import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.models.jpa.entities.ClientEntity;
 import org.keycloak.models.jpa.entities.RealmEntity;
 import org.keycloak.models.jpa.entities.UserEntity;
@@ -19,9 +22,13 @@ import org.keycloak.models.jpa.entities.UserEntity;
 /** All queries and locks use the EntityManager enlisted in this request's transaction. */
 final class PhoneNumberStore {
     static final String REVISION = "cn_phone_rev";
+    static final String OPERATION = "cn_phone_op";
+    private static final int MAX_STORED_OPERATIONS = 32;
     private final EntityManager em;
     private final String realmId;
     private final String attribute;
+
+    record OperationReceipt(String subject, String operationId, String phoneRev, long completedAt) {}
 
     record Snapshot(String phone, String revision) {
         Snapshot {
@@ -76,11 +83,84 @@ final class PhoneNumberStore {
         if (!realmId.equals(user.getRealmId()) || user.getFederationLink() != null) return null;
         // UserEntity cascades REMOVE only. Refresh child entities already managed during bearer authentication.
         for (var item : user.getAttributes()) {
-            if (attribute.equals(item.getName()) || REVISION.equals(item.getName()) || PhoneAccounts.VERIFIED.equals(item.getName())) {
+            if (attribute.equals(item.getName()) || REVISION.equals(item.getName())
+                    || OPERATION.equals(item.getName()) || PhoneAccounts.VERIFIED.equals(item.getName())) {
                 em.refresh(item);
             }
         }
         return user;
+    }
+
+    OperationReceipt readOperation(String subject, String clientId, String operationId) {
+        String prefix = clientId + "|" + operationId + "|";
+        var values = em.createQuery("""
+                select a.value from UserAttributeEntity a
+                where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                """, String.class)
+                .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", OPERATION)
+                .getResultList();
+        for (String raw : values) {
+            if (raw != null && raw.startsWith(prefix)) {
+                String[] parts = raw.split("\\|", 4);
+                if (parts.length == 4) {
+                    try {
+                        return new OperationReceipt(subject, operationId, parts[2], Long.parseLong(parts[3]));
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    boolean recordOperation(UserModel target, String subject, String clientId, String operationId,
+                            String phoneRev, long completedAt) {
+        String prefix = clientId + "|" + operationId + "|";
+        var existing = em.createQuery("""
+                select a.value from UserAttributeEntity a
+                where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                """, String.class)
+                .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", OPERATION)
+                .getResultList();
+        for (String raw : existing) {
+            if (raw != null && raw.startsWith(prefix)) return false;
+        }
+        var updated = new ArrayList<String>(existing);
+        updated.add(prefix + phoneRev + "|" + completedAt);
+        while (updated.size() > MAX_STORED_OPERATIONS) {
+            updated.removeFirst();
+        }
+        target.setAttribute(OPERATION, updated);
+        return true;
+    }
+
+    static boolean lockPasswordActionAndHasPassword(KeycloakSession session, RealmModel realm, String subject) {
+        var jpa = session.getProvider(JpaConnectionProvider.class);
+        if (jpa == null) return false;
+        var em = jpa.getEntityManager();
+        if (em == null) return false;
+        var dialect = em.getEntityManagerFactory().unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
+        if (dialect instanceof PostgreSQLDialect) {
+            em.createNativeQuery("select 1 from pg_advisory_xact_lock(hashtextextended(:lockKey, 0))", Integer.class)
+                    .setParameter("lockKey", "cn:pwd-action:" + realm.getId() + ":" + subject).getSingleResult();
+        } else {
+            em.find(UserEntity.class, subject, LockModeType.PESSIMISTIC_WRITE);
+        }
+        Long count = em.createQuery("""
+                select count(c.id) from CredentialEntity c
+                where c.user.id = :subject and c.user.realmId = :realm and c.type = :type
+                """, Long.class)
+                .setParameter("subject", subject)
+                .setParameter("realm", realm.getId())
+                .setParameter("type", PasswordCredentialModel.TYPE)
+                .getSingleResult();
+        return count != null && count > 0;
+    }
+
+    static void flushJpa(KeycloakSession session) {
+        var jpa = session.getProvider(JpaConnectionProvider.class);
+        if (jpa != null && jpa.getEntityManager() != null) {
+            jpa.getEntityManager().flush();
+        }
     }
 
     private static List<String> values(UserEntity user, String name) {

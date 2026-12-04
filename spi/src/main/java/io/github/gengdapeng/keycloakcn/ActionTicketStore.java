@@ -117,6 +117,27 @@ final class ActionTicketStore {
         return won;
     }
 
+    boolean fail(KeycloakSession session, Ticket ticket, String reason) {
+        if (ticket == null || !consume(ticket.ticketId())) return false;
+        writeImmediate(session, objects -> new ActionTicketStore(objects).saveResult(ticket, "FAILED", false, reason));
+        return true;
+    }
+
+    boolean cancel(KeycloakSession session, Ticket ticket) {
+        if (ticket == null || !consume(ticket.ticketId())) return false;
+        writeImmediate(session, objects -> new ActionTicketStore(objects).saveResult(ticket, "CANCELLED", false, "cancelled"));
+        return true;
+    }
+
+    static void writeImmediate(KeycloakSession session, Consumer<SingleUseObjectProvider> write) {
+        var factory = session.getKeycloakSessionFactory();
+        if (factory != null) {
+            KeycloakModelUtils.runJobInTransaction(factory, worker -> write.accept(worker.singleUseObjects()));
+        } else {
+            write.accept(session.singleUseObjects());
+        }
+    }
+
     static void afterCommit(KeycloakSession session, Consumer<SingleUseObjectProvider> write) {
         var factory = session.getKeycloakSessionFactory();
         session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {

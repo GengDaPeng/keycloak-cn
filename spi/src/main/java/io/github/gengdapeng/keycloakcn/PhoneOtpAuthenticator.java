@@ -40,6 +40,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         properties.addAll(List.of(
                 property("phoneAttribute", "Phone user attribute", STRING),
                 property("allowRegistration", "Allow registration (true/false)", STRING),
+                property("requireConsent", "Require external platform consent before registration (true/false)", STRING),
                 property("consentEndpoint", "Platform registration consent endpoint", STRING),
                 property("consentSecret", "Platform registration consent HMAC secret", SECRET),
                 property("sendCooldownSeconds", "Send cooldown (seconds)", STRING),
@@ -150,7 +151,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         }
         var otp = new PhoneOtp(cache);
         String realmId = context.getRealm().getId();
-        var quota = PhoneOtp.QuotaPolicy.from(settings, 10, 600);
+        var quota = PhoneOtp.QuotaPolicy.from(settings);
         var decision = otp.reserveQuota(realmId, phone, context.getConnection().getRemoteAddr(), quota);
         if (decision instanceof PhoneOtp.QuotaResult.Denied) {
             return "cnSendCooldown";
@@ -177,7 +178,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         var state = otp.create(id, phone, code, ttl, settings.integer("maxAttempts", 5, 1, 10));
         if (reason == null) {
             LoginSmsDelivery.schedule(context.getSession(), realmId, configuration(context),
-                    new SmsSender.Message(id, phone, code, "login", ttl), state.expiresAt(), reservation.keys());
+                    new SmsSender.Message(id, phone, code, "login", ttl), state.expiresAt(), reservation.slots());
         } else {
             LOG.debugf("SMS login delivery suppressed: %s", reason);
         }
@@ -194,7 +195,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         if (issued == null || !issued.state().phone().equals(phone)) return "cnOtpRequired";
         String owner = issued.owner();
         boolean allowRegistration = !fixedUser && settings.flag("allowRegistration", false);
-        boolean externalConsent = allowRegistration && WebRegistrationConsentClient.configured(settings);
+        boolean externalConsent = allowRegistration && usesExternalConsent(settings);
         boolean registration = !externalConsent && PhoneAccounts.registrationAllowed(allowRegistration, owner, confirmed);
         boolean needsInlineConsent = !externalConsent && owner.isEmpty() && allowRegistration && !confirmed;
         boolean needsExternalConsent = externalConsent && owner.isEmpty();
@@ -299,7 +300,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         WebRegistrationConsentClient client;
         PhoneAccounts accounts;
         try {
-            if (!settings.flag("allowRegistration", false) || !WebRegistrationConsentClient.configured(settings)) {
+            if (!settings.flag("allowRegistration", false) || !usesExternalConsent(settings)) {
                 clearPendingConsent(context);
                 htmlChallenge.accept(new SmsPage(pending.phone(), "cnPhoneUnavailable", false, false));
                 return;
@@ -406,7 +407,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
             var settings = settings(context);
             var data = response(context);
             String fixedPhone = fixedUserPhone(context, settings);
-            boolean externalConsent = WebRegistrationConsentClient.configured(settings);
+            boolean externalConsent = usesExternalConsent(settings);
             form.setAttribute("cnCooldownSeconds", data.cooldownSeconds())
                     .setAttribute("cnChallengeId", data.challengeId())
                     .setAttribute("cnCaptchaImage", data.captchaImage())
@@ -419,6 +420,10 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
             else if (error != null) form.setError(error);
             else if (sent) form.setSuccess("cnOtpSent");
         }
+    }
+
+    static boolean usesExternalConsent(CnSettings settings) {
+        return settings.flag("requireConsent", false) || WebRegistrationConsentClient.configured(settings);
     }
 
     static CnSettings settings(AuthenticationFlowContext context) {

@@ -64,8 +64,9 @@ final class HttpTransport {
             var response = pending.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             int status = response.statusCode();
             if (readJson ? status != 200 : status < 200 || status >= 300) {
-                // 4xx or 502/503 gateway rejections before upstream acceptance are unsent; 504/other 5xx may be unknown.
-                var outcome = (status >= 400 && status < 500) || status == 501 || status == 503
+                // Only unambiguous pre-dispatch client rejections (4xx except 408 timeout) and 501 are NOT_SENT.
+                // 408, 500, 502, 503, 504 may occur after upstream dispatch and must be treated as UNKNOWN.
+                var outcome = (status >= 400 && status < 500 && status != 408) || status == 501
                         ? SmsDeliveryException.Outcome.NOT_SENT
                         : SmsDeliveryException.Outcome.UNKNOWN;
                 throw new SmsDeliveryException(outcome, "Unexpected upstream HTTP status");

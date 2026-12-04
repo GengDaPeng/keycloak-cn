@@ -45,7 +45,6 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     private static final Pattern LOGIN_REF = Pattern.compile("[a-zA-Z0-9._:-]{8,128}");
     private static final Pattern PROOF_TOKEN = Pattern.compile("[a-f0-9]{64}");
     private static final Pattern REG_REF = Pattern.compile("[a-zA-Z][a-zA-Z0-9._-]{7,63}");
-    private static final int OPERATION_RECEIPT_TTL = 1800;
 
     private final KeycloakSession session;
 
@@ -73,11 +72,6 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
         String newOtpKey(String proofToken, String newPhone) {
             return "cn:phone-change:new-otp:" + Crypto.sha256(proofToken + "\n" + newPhone);
-        }
-
-        String operationKey(String subject, String operationId) {
-            return "cn:phone-change:op:" + Crypto.sha256(String.join("\n",
-                    realm.getId(), client.getClientId(), subject, operationId));
         }
     }
 
@@ -138,6 +132,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var user = requireEligibleUser(caller, subject);
         if (!PhoneAccounts.verified(user)) return failure(409, "phone_unavailable");
         var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
         var snapshot = store.readForSend(subject);
         if (snapshot == null || snapshot.phone().isBlank()) return failure(409, "phone_unavailable");
 
@@ -148,7 +145,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             var sender = SmsSenders.create(sms);
             int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
             int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            var quota = PhoneOtp.QuotaPolicy.from(sms, 60, 3600);
+            var quota = PhoneOtp.QuotaPolicy.from(sms);
             var otp = new PhoneOtp(cache);
             var decision = otp.reserveQuota(caller.realm().getId(), snapshot.phone(), source, quota);
             if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
@@ -203,6 +200,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         if (cache.get(key) == null) return failure(401, "code_expired");
 
         var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
         store.lockAppOtp(key, caller.client().getId());
         var data = cache.get(key);
         if (data == null) return failure(401, "code_expired");
@@ -233,7 +233,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var caller = authorize();
         if (input == null) return failure(400, "invalid_request");
         String subject = subject(input.subject());
-        String targetClientId = requireBrowserClient(caller.realm(), input.targetClientId());
+        String targetClientId = requireBrowserClient(caller, input.targetClientId());
         String channel = channel(input.channel());
         String loginRef = loginRef(input.platformLoginRef());
         String opId = operationId(input.operationId());
@@ -242,7 +242,11 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var user = requireEligibleUser(caller, subject);
         if (!PhoneAccounts.verified(user)) return failure(409, "phone_unavailable");
         if (!PhoneAccounts.hasPassword(user)) return failure(409, "password_not_configured");
-        var snapshot = accounts.store().readForSend(subject);
+        var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
+        var snapshot = store.readForSend(subject);
         if (snapshot == null || snapshot.phone().isBlank()) return failure(409, "phone_unavailable");
 
         var ticket = new ActionTicketStore(session.singleUseObjects()).issue(
@@ -281,7 +285,11 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                 || !Objects.equals(result.operationId(), opId)) {
             return failure(403, "ticket_invalid");
         }
-        var current = accounts.store().readForSend(subject);
+        var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
+        var current = store.readForSend(subject);
         if (current == null || !current.matches(result.oldPhone(), result.oldRev())) {
             return failure(409, "phone_state_changed");
         }
@@ -308,6 +316,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var user = requireEligibleUser(caller, subject);
         if (!PhoneAccounts.verified(user)) return failure(409, "phone_unavailable");
         var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
         String proofKey = caller.proofKey(proofToken);
         store.lockAppOtp(proofKey, caller.client().getId());
 
@@ -327,11 +338,14 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
         var sms = caller.sms();
         PhoneOtp.QuotaReservation reservation = null;
+        boolean boundByThisCall = false;
+        long remainingProof = Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond();
+        if (remainingProof <= 0) return failure(403, "proof_invalid");
         try {
             var sender = SmsSenders.create(sms);
             int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
             int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            var quota = PhoneOtp.QuotaPolicy.from(sms, 60, 3600);
+            var quota = PhoneOtp.QuotaPolicy.from(sms);
             var otp = new PhoneOtp(cache);
             var decision = otp.reserveQuota(caller.realm().getId(), newPhone, source, quota);
             if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
@@ -339,25 +353,34 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                         "retryAfterSeconds", denied.retryAfterSeconds()));
             }
             reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
+
+            // Persist target phone binding immediately BEFORE SMS dispatch so UNKNOWN timeouts retain the bound number.
+            if (bound.isEmpty()) {
+                var updatedProof = new HashMap<>(proof);
+                updatedProof.put("boundNewPhone", newPhone);
+                long bindTtl = remainingProof;
+                ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, bindTtl, updatedProof));
+                boundByThisCall = true;
+            }
+
             String id = Crypto.randomHex(16);
             String code = PhoneOtp.code();
             var state = otp.create(id, newPhone, code, ttl, attempts);
             sender.send(new SmsSender.Message(id, newPhone, code, "phone-change-new", ttl));
 
-            long remainingProof = Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond();
-            if (remainingProof <= 0) return failure(403, "proof_invalid");
-            var updatedProof = new HashMap<>(proof);
-            updatedProof.put("boundNewPhone", newPhone);
-            cache.put(proofKey, remainingProof, updatedProof);
-
             String newOtpKey = caller.newOtpKey(proofToken, newPhone);
             var previous = cache.get(newOtpKey);
             if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
-            cache.put(newOtpKey, ttl, PhoneOtp.encode(state));
+            var encodedOtp = PhoneOtp.encode(state);
+            ActionTicketStore.writeImmediate(session, objects -> objects.put(newOtpKey, ttl, encodedOtp));
             return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
                 if (reservation != null) reservation.release();
+                if (boundByThisCall) {
+                    long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
+                    ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));
+                }
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
@@ -365,6 +388,10 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
             if (reservation != null) reservation.release();
+            if (boundByThisCall) {
+                long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
+                ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));
+            }
             return failure(503, "unavailable");
         }
     }
@@ -395,6 +422,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var store = accounts.store();
         var current = store.lockForConfirm(subject, newPhone);
         if (current == null) return failure(403, "account_unavailable");
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
         var user = requireEligibleUser(caller, subject);
         if (!PhoneAccounts.verified(user)) return failure(409, "phone_unavailable");
         var proof = loadProof(cache, proofKey, caller, subject, channel, loginRef, opId);
@@ -425,6 +455,11 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         try {
             var target = user instanceof CachedUserModel cached ? cached.getDelegateForUpdate() : user;
             String newRev = Crypto.randomHex(16);
+            long completedAt = Instant.now().getEpochSecond();
+            if (!store.recordOperation(target, subject, caller.client().getClientId(), opId, newRev, completedAt)) {
+                session.getTransactionManager().setRollbackOnly();
+                return failure(409, "operation_already_completed");
+            }
             accounts.update(target, newPhone);
             target.setSingleAttribute(PhoneNumberStore.REVISION, newRev);
             store.flush();
@@ -439,13 +474,6 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                     .detail("cn_phone_rev", newRev)
                     .success();
 
-            long completedAt = Instant.now().getEpochSecond();
-            String opKey = caller.operationKey(subject, opId);
-            ActionTicketStore.afterCommit(session, objects -> objects.put(opKey, OPERATION_RECEIPT_TTL, Map.of(
-                    "status", "COMPLETED",
-                    "subject", subject,
-                    "phoneRev", newRev,
-                    "completedAt", Long.toString(completedAt))));
             return response(200, Map.of("status", "COMPLETED", "subject", subject, "phoneRev", newRev));
         } catch (RuntimeException e) {
             session.getTransactionManager().setRollbackOnly();
@@ -459,15 +487,15 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var caller = authorize();
         String validOpId = operationId(opId);
         String validSubject = subject(subject);
-        var data = session.singleUseObjects().get(caller.operationKey(validSubject, validOpId));
-        if (data == null || !"COMPLETED".equals(data.get("status"))) {
+        var receipt = accounts(caller).store().readOperation(validSubject, caller.client().getClientId(), validOpId);
+        if (receipt == null) {
             return failure(404, "not_found");
         }
         return response(200, Map.of(
                 "status", "COMPLETED",
-                "subject", data.get("subject"),
-                "phoneRev", data.get("phoneRev"),
-                "completedAt", Long.parseLong(data.get("completedAt"))));
+                "subject", receipt.subject(),
+                "phoneRev", receipt.phoneRev(),
+                "completedAt", receipt.completedAt()));
     }
 
     @POST
@@ -476,7 +504,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var caller = authorize();
         if (input == null) return failure(400, "invalid_request");
         String subject = subject(input.subject());
-        String targetClientId = requireBrowserClient(caller.realm(), input.targetClientId());
+        String targetClientId = requireBrowserClient(caller, input.targetClientId());
         String channel = channel(input.channel());
         String loginRef = loginRef(input.platformLoginRef());
         String opId = operationId(input.operationId());
@@ -590,11 +618,18 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         return user;
     }
 
-    private String requireBrowserClient(RealmModel realm, String targetClientId) {
+    private String requireBrowserClient(Caller caller, String targetClientId) {
         String id = targetClientId == null ? "" : targetClientId.strip();
         if (id.isEmpty() || id.length() > 128) throw new WebApplicationException(failure(400, "target_client_invalid"));
-        var target = realm.getClientByClientId(id);
-        if (target == null || !target.isEnabled() || !target.isStandardFlowEnabled()) {
+        var target = caller.realm().getClientByClientId(id);
+        if (target == null || !target.isEnabled() || target.isPublicClient() || !target.isStandardFlowEnabled()) {
+            throw new WebApplicationException(failure(403, "target_client_forbidden"));
+        }
+        String allowed = caller.policy().get("targetClients", "");
+        boolean permitted = allowed.isBlank()
+                ? caller.client().getClientId().equals(id)
+                : Arrays.stream(allowed.split(",")).map(String::strip).anyMatch(id::equals);
+        if (!permitted) {
             throw new WebApplicationException(failure(403, "target_client_forbidden"));
         }
         return id;

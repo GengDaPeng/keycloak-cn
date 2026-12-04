@@ -42,8 +42,12 @@ public final class AliyunSmsSender implements SmsSender {
             if (!name.equals("host")) request.header(name, value);
         });
         request.header("Authorization", authorization("POST", uri, headers, hash, accessKeyId, secret));
-        if (!"OK".equals(HttpTransport.json(request.build()).path("Code").textValue())) {
-            throw new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "Aliyun rejected the SMS request");
+        String code = HttpTransport.json(request.build()).path("Code").textValue();
+        if (!"OK".equals(code)) {
+            var outcome = code != null && !code.isBlank()
+                    ? SmsDeliveryException.Outcome.NOT_SENT
+                    : SmsDeliveryException.Outcome.UNKNOWN;
+            throw new SmsDeliveryException(outcome, "Aliyun rejected or returned an ambiguous SMS response");
         }
     }
 

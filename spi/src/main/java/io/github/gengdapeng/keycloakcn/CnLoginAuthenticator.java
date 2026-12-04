@@ -133,8 +133,7 @@ public final class CnLoginAuthenticator extends UsernamePasswordForm {
         var user = context.getUser();
         if (user == null || ticket == null || Objects.equals(ticket.subject(), user.getId())) return false;
         var store = new ActionTicketStore(context.getSession().singleUseObjects());
-        store.consume(ticket.ticketId());
-        store.saveResult(ticket, "FAILED", false, "subject_mismatch");
+        store.fail(context.getSession(), ticket, "subject_mismatch");
         var form = context.form();
         form.setAttribute("cnAccountMismatch", true);
         form.setAttribute("cnSmsTabEnabled", false);

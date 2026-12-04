@@ -126,7 +126,7 @@ public final class AppAuthResource implements RealmResourceProvider {
             var sender = SmsSenders.create(sms);
             int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
             int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            var quota = PhoneOtp.QuotaPolicy.from(sms, 60, 3600);
+            var quota = PhoneOtp.QuotaPolicy.from(sms);
             if (!acceptCaptcha(caller, source, input, cache)) return failure(403, "captcha_required");
             var otp = new PhoneOtp(cache);
             String realmId = caller.realm().getId();

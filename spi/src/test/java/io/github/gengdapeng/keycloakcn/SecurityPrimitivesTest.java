@@ -232,6 +232,49 @@ class SecurityPrimitivesTest {
     }
 
     @Test
+    void delayedOwnerTaggedQuotaReleaseNeverDeletesSubsequentLiveSlot() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var policy = new PhoneOtp.QuotaPolicy(60, 5, 10, 1, 3600, 10);
+
+        var first = otp.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, first);
+        var firstRes = ((PhoneOtp.QuotaResult.Admitted) first).reservation();
+
+        // Advance past first reservation's cooldown & source window, then request B acquires the same slot
+        clock.advance(3601);
+        var second = otp.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, second);
+
+        // Delayed cleanup from A must NOT delete B's active cooldown or source slot!
+        firstRes.release();
+        var third = otp.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, third);
+        assertEquals("phone_cooldown", ((PhoneOtp.QuotaResult.Denied) third).limitScope());
+        var otherPhoneSameIp = otp.reserveQuota("realm-a", "13900001002", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, otherPhoneSameIp);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) otherPhoneSameIp).limitScope());
+    }
+
+    @Test
+    void largeCampusNatQuotaUsesBoundedLogAdmission() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 200, 3600, 50000);
+        // Simulate 200 distinct students behind one campus NAT IP; must admit all 200 and deny the 201st quickly
+        for (int i = 0; i < 200; i++) {
+            String phone = String.format("139%08d", i);
+            var res = otp.reserveQuota("realm-a", phone, "203.0.113.10", policy);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+        }
+        var denied = otp.reserveQuota("realm-a", "13999999999", "203.0.113.10", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, denied);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) denied).limitScope());
+    }
+
+    @Test
     void registrationRequiresEnabledAndExplicitConsentAndNoExistingOwner() {
         assertFalse(PhoneAccounts.registrationAllowed(false, "", true));
         assertFalse(PhoneAccounts.registrationAllowed(true, "", false));

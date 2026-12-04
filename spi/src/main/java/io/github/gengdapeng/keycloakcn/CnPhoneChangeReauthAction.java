@@ -10,6 +10,7 @@ import org.keycloak.models.Constants;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.services.managers.AuthenticationManager;
+import org.keycloak.sessions.AuthenticationSessionModel;
 
 /**
  * Application-initiated action proving fresh current-password authentication for an exact subject during
@@ -39,6 +40,24 @@ public final class CnPhoneChangeReauthAction implements RequiredActionProvider, 
         verifyAndComplete(context);
     }
 
+    @Override
+    public void initiatedActionCanceled(KeycloakSession session, AuthenticationSessionModel authSession) {
+        if (authSession == null || !ID.equals(authSession.getClientNote(Constants.KC_ACTION))) return;
+        String ticketId = authSession.getClientNote(Constants.KC_ACTION_PARAMETER);
+        if (!ActionTicketStore.validId(ticketId)) return;
+        var realm = session.getContext().getRealm();
+        var client = authSession.getClient();
+        var user = authSession.getAuthenticatedUser();
+        var store = new ActionTicketStore(session.singleUseObjects());
+        var ticket = store.loadActive(ticketId);
+        if (ticket != null && ticket.kind() == ActionTicketStore.Kind.PHONE_CHANGE_PASSWORD_REAUTH
+                && realm != null && Objects.equals(ticket.realmId(), realm.getId())
+                && client != null && Objects.equals(ticket.targetClientId(), client.getClientId())
+                && (user == null || Objects.equals(ticket.subject(), user.getId()))) {
+            store.cancel(session, ticket);
+        }
+    }
+
     private void verifyAndComplete(RequiredActionContext context) {
         var auth = context.getAuthenticationSession();
         var user = context.getUser();
@@ -52,8 +71,7 @@ public final class CnPhoneChangeReauthAction implements RequiredActionProvider, 
             return;
         }
         if (user == null || !Objects.equals(ticket.subject(), user.getId())) {
-            store.consume(ticket.ticketId());
-            store.saveResult(ticket, "FAILED", false, "subject_mismatch");
+            store.fail(context.getSession(), ticket, "subject_mismatch");
             context.failure("cnAccountMismatch");
             return;
         }
@@ -61,7 +79,7 @@ public final class CnPhoneChangeReauthAction implements RequiredActionProvider, 
                 && "password".equals(auth.getAuthNote(CnLoginAuthenticator.FRESH_AUTH_METHOD))
                 && "true".equals(auth.getAuthNote(AuthenticationManager.PASSWORD_VALIDATED));
         if (!freshPassword) {
-            store.saveResult(ticket, "FAILED", false, "password_reauth_required");
+            store.fail(context.getSession(), ticket, "password_reauth_required");
             context.failure("cnActionExpired");
             return;
         }

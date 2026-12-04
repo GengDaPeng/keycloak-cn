@@ -363,6 +363,7 @@ class CnLoginAuthenticatorTest {
     }
 
     @Test void ssoSubjectMismatchBlocksActionTicketBeforeRenderingForm() {
+        when(session.getKeycloakSessionFactory()).thenReturn(null);
         var auth = context.getAuthenticationSession();
         var client = mock(ClientModel.class);
         when(client.getClientId()).thenReturn("jwxt-web");

@@ -16,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.keycloak.authentication.RequiredActionContext;
 import org.keycloak.common.Profile;
+import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.forms.login.LoginFormsProvider;
 import org.keycloak.models.ClientModel;
@@ -68,6 +69,7 @@ class ActionRequiredActionsTest {
 
         when(session.singleUseObjects()).thenReturn(cache);
         when(session.getKeycloakSessionFactory()).thenReturn(null);
+        doReturn(null).when(session).getProvider(JpaConnectionProvider.class);
         when(session.sessions().getUserSessionsStream(eq(realm), any(UserModel.class))).thenAnswer(call -> Stream.empty());
         when(session.sessions().getOfflineUserSessionsStream(eq(realm), any(UserModel.class))).thenAnswer(call -> Stream.empty());
         when(session.getContext().getRealm()).thenReturn(realm);
@@ -125,19 +127,21 @@ class ActionRequiredActionsTest {
     }
 
     @Test void updatePasswordPasswordedRequiresFreshPasswordAndCommitsReceipt() {
-        var ticket = issuePasswordTicket(true);
+        var rejectedTicket = issuePasswordTicket(true);
         var action = new CnUpdatePasswordAction();
         assertEquals(-1, action.getMaxAuthAge(session));
 
-        // SMS-only auth rejected for passworded user
+        // SMS-only auth rejected and consumes ticket cleanly to terminal FAILED
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_SUBJECT, SUBJECT_A);
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_METHOD, "sms");
         action.requiredActionChallenge(context);
         verify(context).failure("cnActionExpired");
-        assertEquals("FAILED", store.loadResult(ticket.ticketId()).status());
-        assertEquals("reauth_required", store.loadResult(ticket.ticketId()).reason());
+        assertNull(store.loadActive(rejectedTicket.ticketId()));
+        assertEquals("FAILED", store.loadResult(rejectedTicket.ticketId()).status());
+        assertEquals("reauth_required", store.loadResult(rejectedTicket.ticketId()).reason());
 
-        // Fresh password succeeds
+        // Fresh password with a fresh ticket succeeds
+        var ticket = issuePasswordTicket(true);
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_METHOD, "password");
         authNotes.put(AuthenticationManager.PASSWORD_VALIDATED, "true");
         action.requiredActionChallenge(context);
@@ -161,6 +165,27 @@ class ActionRequiredActionsTest {
         var result = store.loadResult(ticket.ticketId());
         assertEquals("COMPLETED", result.status());
         assertTrue(result.logoutOtherSessions());
+
+        // Single-winner guarantee: concurrent subject_mismatch cannot overwrite COMPLETED!
+        assertFalse(store.fail(session, ticket, "subject_mismatch"));
+        assertEquals("COMPLETED", store.loadResult(ticket.ticketId()).status());
+    }
+
+    @Test void updatePasswordInitiatedActionCanceledMarksTicketCancelledAndNeverBypassesGuard() {
+        var ticket = issuePasswordTicket(true);
+        var action = new CnUpdatePasswordAction();
+        action.initiatedActionCanceled(session, auth);
+        assertNull(store.loadActive(ticket.ticketId()));
+        assertEquals("CANCELLED", store.loadResult(ticket.ticketId()).status());
+
+        // Even if cancel-aia=true is posted to processAction during enforced flow, verifyContext STILL runs!
+        var ticket2 = issuePasswordTicket(true);
+        when(context.getUser()).thenReturn(userB);
+        formData.putSingle("cancel-aia", "true");
+        action.processAction(context);
+        verify(context).failure("cnAccountMismatch");
+        verify(userB.credentialManager(), never()).updateCredential(any());
+        assertEquals("FAILED", store.loadResult(ticket2.ticketId()).status());
     }
 
     @Test void updatePasswordPasswordlessAllowsSmsAndBlocksToctouDowngrade() {
@@ -173,20 +198,33 @@ class ActionRequiredActionsTest {
         action.requiredActionChallenge(context);
         verify(form).setAttribute("cnPasswordMode", "set");
 
-        // If user gained a password concurrently, SMS auth is no longer accepted!
+        // If user gained a password concurrently, SMS auth is rejected and ticket terminates!
         userAHasPassword = true;
         formData.putSingle("password-new", "FirstPass!123");
         formData.putSingle("password-confirm", "FirstPass!123");
         action.processAction(context);
         verify(context).failure("cnActionExpired");
         verify(userA.credentialManager(), never()).updateCredential(any());
+        assertNull(store.loadActive(ticket.ticketId()));
 
-        // When still passwordless, SMS reauth succeeds
+        // Fresh ticket when still passwordless succeeds via SMS
         userAHasPassword = false;
+        var ticket2 = issuePasswordTicket(false);
         action.processAction(context);
         assertEquals(RequiredActionContext.Status.SUCCESS, status);
         commitTransactions();
-        assertEquals("COMPLETED", store.loadResult(ticket.ticketId()).status());
+        assertEquals("COMPLETED", store.loadResult(ticket2.ticketId()).status());
+
+        // Even if CachedUserModel still reports hasPassword=false, DB credential check under lock blocks a second SMS ticket!
+        var ticket3 = issuePasswordTicket(false);
+        try (var mockedStore = mockStatic(PhoneNumberStore.class)) {
+            mockedStore.when(() -> PhoneNumberStore.lockPasswordActionAndHasPassword(session, realm, SUBJECT_A))
+                    .thenReturn(true);
+            action.processAction(context);
+            verify(context, times(2)).failure("cnActionExpired");
+            assertEquals("FAILED", store.loadResult(ticket3.ticketId()).status());
+            assertEquals("reauth_required", store.loadResult(ticket3.ticketId()).reason());
+        }
     }
 
     @Test void updatePasswordSubjectMismatchConsumesTicketAndWritesZeroPassword() {
@@ -225,21 +263,25 @@ class ActionRequiredActionsTest {
         clientNotes.put(Constants.KC_ACTION, CnPhoneChangeReauthAction.ID);
         clientNotes.put(Constants.KC_ACTION_PARAMETER, ticket.ticketId());
 
-        // SMS login rejected
+        // SMS login rejected and consumes ticket to terminal FAILED
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_SUBJECT, SUBJECT_A);
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_METHOD, "sms");
         action.requiredActionChallenge(context);
         verify(context).failure("cnActionExpired");
-        assertNotNull(store.loadActive(ticket.ticketId()));
+        assertNull(store.loadActive(ticket.ticketId()));
+        assertEquals("password_reauth_required", store.loadResult(ticket.ticketId()).reason());
 
-        // Fresh password with matching subject succeeds and writes VERIFIED on commit
+        // Fresh password with matching subject on a fresh ticket succeeds and writes VERIFIED on commit
+        var ticketValid = store.issue(ActionTicketStore.Kind.PHONE_CHANGE_PASSWORD_REAUTH, "realm", "bff", "jwxt-web",
+                SUBJECT_A, "WEB", "login-ref-2", "op-chg-01b", "13900001111", "rev-1", true, 300);
+        clientNotes.put(Constants.KC_ACTION_PARAMETER, ticketValid.ticketId());
         authNotes.put(CnLoginAuthenticator.FRESH_AUTH_METHOD, "password");
         authNotes.put(AuthenticationManager.PASSWORD_VALIDATED, "true");
         action.requiredActionChallenge(context);
         verify(context).success();
-        assertNull(store.loadActive(ticket.ticketId()));
+        assertNull(store.loadActive(ticketValid.ticketId()));
         commitTransactions();
-        var result = store.loadResult(ticket.ticketId());
+        var result = store.loadResult(ticketValid.ticketId());
         assertEquals("VERIFIED", result.status());
         assertEquals("13900001111", result.oldPhone());
         assertEquals("rev-1", result.oldRev());

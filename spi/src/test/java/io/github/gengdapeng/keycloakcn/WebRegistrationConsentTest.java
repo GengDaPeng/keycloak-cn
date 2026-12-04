@@ -264,6 +264,18 @@ class WebRegistrationConsentTest {
         assertEquals(0, acceptCalls.get());
     }
 
+    @Test void requireConsentFailsClosedWhenEndpointIsMissing() {
+        realmAttrs.remove("cn_sms_consent_endpoint");
+        realmAttrs.put("cn_sms_require_consent", "true");
+        seedDeliveredOtp("");
+        post.putSingle("phone", PHONE);
+        post.putSingle("otp", CODE);
+        post.putSingle("confirmRegistration", "true");
+        new PhoneOtpAuthenticator().action(context);
+        verify(form).setError("cnConsentUnavailable");
+        verify(session.users(), never()).addUser(any(), anyString());
+    }
+
     @Test void realmAttributeConsentSecretIsIgnoredAndFailsClosed() {
         execConfig.clear();
         realmAttrs.put("cn_sms_consent_secret", SECRET);

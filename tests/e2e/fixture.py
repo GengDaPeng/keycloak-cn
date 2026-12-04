@@ -58,6 +58,7 @@ realm["attributes"] = {
     "cn_sms_template_code": "SMS_E2E",
     "cn_app_auth_clients": "app-bff, app-bff-peer, app-no-aud",
     "cn_account_security_clients": "app-bff",
+    "cn_account_security_target_clients": "jwxt-browser",
     "cn_own_phone_clients": "cn-e2e",
     "cn_own_phone_audience": "cn-own-phone",
 }
@@ -144,5 +145,15 @@ for client in ("app-bff", "app-bff-peer", "app-forbidden", "app-no-aud"):
         ]
     realm["clients"].append(item)
     realm["users"].append({"username": "service-account-" + client, "enabled": True, "serviceAccountClientId": client})
+
+# Confidential authorization-code browser client for ticketed platform security actions (design §3.4).
+realm["clients"].append({
+    "clientId": "jwxt-browser", "enabled": True, "publicClient": False, "protocol": "openid-connect",
+    "clientAuthenticatorType": "client-secret",
+    "secret": hmac.digest(os.environ["E2E_FIXTURE"].encode(), b"jwxt-browser", "sha256").hex(),
+    "standardFlowEnabled": True, "directAccessGrantsEnabled": False, "serviceAccountsEnabled": False,
+    "redirectUris": [origin + "/app"], "baseUrl": origin + "/app",
+    "attributes": {"pkce.code.challenge.method": "S256", "id.token.signed.response.alg": "RS256"},
+})
 
 Path(sys.argv[1]).write_text(json.dumps(realm, ensure_ascii=False), encoding="utf-8")

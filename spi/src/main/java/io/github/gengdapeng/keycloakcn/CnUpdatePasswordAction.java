@@ -44,7 +44,7 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
             super.requiredActionChallenge(context);
             return;
         }
-        var verified = verifyContext(context);
+        var verified = verifyContext(context, false);
         if (verified == null) return;
         context.form().setAttribute("cnPasswordMode", verified.hasPassword() ? "update" : "set");
         super.requiredActionChallenge(context);
@@ -56,32 +56,41 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
             super.processAction(context);
             return;
         }
-        var formData = context.getHttpRequest().getDecodedFormParameters();
-        if ("true".equals(formData.getFirst("cancel-aia"))) {
-            var store = new ActionTicketStore(context.getSession().singleUseObjects());
-            var ticket = store.loadActive(context.getAuthenticationSession().getClientNote(Constants.KC_ACTION_PARAMETER));
-            if (ticket != null && context.getUser() != null && Objects.equals(ticket.subject(), context.getUser().getId())) {
-                store.consume(ticket.ticketId());
-                store.saveResult(ticket, "CANCELLED", false, "cancelled");
-            }
-            super.processAction(context);
-            return;
-        }
-        var verified = verifyContext(context);
+        var verified = verifyContext(context, true);
         if (verified == null) return;
 
         super.processAction(context);
         if (context.getStatus() != RequiredActionContext.Status.SUCCESS) return;
 
+        PhoneNumberStore.flushJpa(context.getSession());
         var store = new ActionTicketStore(context.getSession().singleUseObjects());
         if (!store.consume(verified.ticketId())) {
             context.getSession().getTransactionManager().setRollbackOnly();
             context.failure("cnActionExpired");
             return;
         }
+        var formData = context.getHttpRequest().getDecodedFormParameters();
         boolean logoutOtherSessions = "on".equals(formData.getFirst("logout-sessions"));
         ActionTicketStore.afterCommit(context.getSession(),
                 objects -> new ActionTicketStore(objects).saveResult(verified, "COMPLETED", logoutOtherSessions, ""));
+    }
+
+    @Override
+    public void initiatedActionCanceled(KeycloakSession session, AuthenticationSessionModel authSession) {
+        if (authSession == null || !isUpdatePasswordAia(authSession)) return;
+        String ticketId = authSession.getClientNote(Constants.KC_ACTION_PARAMETER);
+        if (!ActionTicketStore.validId(ticketId)) return;
+        var realm = session.getContext().getRealm();
+        var client = authSession.getClient();
+        var user = authSession.getAuthenticatedUser();
+        var store = new ActionTicketStore(session.singleUseObjects());
+        var ticket = store.loadActive(ticketId);
+        if (ticket != null && ticket.kind() == ActionTicketStore.Kind.PASSWORD_ACTION
+                && realm != null && Objects.equals(ticket.realmId(), realm.getId())
+                && client != null && Objects.equals(ticket.targetClientId(), client.getClientId())
+                && (user == null || Objects.equals(ticket.subject(), user.getId()))) {
+            store.cancel(session, ticket);
+        }
     }
 
     static boolean isUpdatePasswordAia(AuthenticationSessionModel auth) {
@@ -95,7 +104,7 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
         return new CnSettings("password_action", Map.of(), realm).flag("requireTicket", false);
     }
 
-    private ActionTicketStore.Ticket verifyContext(RequiredActionContext context) {
+    private ActionTicketStore.Ticket verifyContext(RequiredActionContext context, boolean serializeWrite) {
         var auth = context.getAuthenticationSession();
         var user = context.getUser();
         var store = new ActionTicketStore(context.getSession().singleUseObjects());
@@ -108,19 +117,20 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
             return null;
         }
         if (user == null || !Objects.equals(ticket.subject(), user.getId())) {
-            store.consume(ticket.ticketId());
-            store.saveResult(ticket, "FAILED", false, "subject_mismatch");
+            store.fail(context.getSession(), ticket, "subject_mismatch");
             context.failure("cnAccountMismatch");
             return null;
         }
+        boolean dbHasPassword = serializeWrite && !ticket.hasPassword()
+                && PhoneNumberStore.lockPasswordActionAndHasPassword(context.getSession(), context.getRealm(), user.getId());
         String freshSubject = auth.getAuthNote(CnLoginAuthenticator.FRESH_AUTH_SUBJECT);
         String freshMethod = auth.getAuthNote(CnLoginAuthenticator.FRESH_AUTH_METHOD);
-        boolean requiresPassword = ticket.hasPassword() || PhoneAccounts.hasPassword(user);
+        boolean requiresPassword = ticket.hasPassword() || PhoneAccounts.hasPassword(user) || dbHasPassword;
         boolean fresh = Objects.equals(user.getId(), freshSubject) && (requiresPassword
                 ? "password".equals(freshMethod) && "true".equals(auth.getAuthNote(AuthenticationManager.PASSWORD_VALIDATED))
                 : "sms".equals(freshMethod) || "password".equals(freshMethod));
         if (!fresh) {
-            store.saveResult(ticket, "FAILED", false, "reauth_required");
+            store.fail(context.getSession(), ticket, "reauth_required");
             context.failure("cnActionExpired");
             return null;
         }

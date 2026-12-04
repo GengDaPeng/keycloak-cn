@@ -34,6 +34,10 @@ final class PhoneOtp {
 
     record QuotaPolicy(int cooldownSeconds, int maxPerPhoneHour, int maxPerPhoneDay,
                        int maxPerSourceWindow, int sourceWindowSeconds, int maxPerSourceDay) {
+        static QuotaPolicy from(CnSettings sms) {
+            return from(sms, 60, 3600);
+        }
+
         static QuotaPolicy from(CnSettings sms, int defaultMaxPerIp, int defaultIpWindowSeconds) {
             int cooldown = sms.integer("sendCooldownSeconds", 60, 1, 600);
             int phoneHour = sms.integer("maxSendsPerPhoneHour", 5, 1, 100);
@@ -45,25 +49,39 @@ final class PhoneOtp {
         }
     }
 
+    record ReservedSlot(String key, String ownerKey, long expiresAt) {}
+
     static final class QuotaReservation {
         private final SingleUseObjectProvider cache;
-        private final List<String> keys;
+        private final Clock clock;
+        private final List<ReservedSlot> slots;
         private boolean released;
 
-        private QuotaReservation(SingleUseObjectProvider cache, List<String> keys) {
+        private QuotaReservation(SingleUseObjectProvider cache, Clock clock, List<ReservedSlot> slots) {
             this.cache = cache;
-            this.keys = List.copyOf(keys);
+            this.clock = clock;
+            this.slots = List.copyOf(slots);
         }
 
-        List<String> keys() {
-            return keys;
+        List<ReservedSlot> slots() {
+            return slots;
         }
 
         void release() {
             if (released) return;
             released = true;
-            for (int i = keys.size() - 1; i >= 0; i--) {
-                cache.remove(keys.get(i));
+            releaseSlots(cache, clock, slots);
+        }
+    }
+
+    static void releaseSlots(SingleUseObjectProvider cache, Clock clock, List<ReservedSlot> slots) {
+        if (slots == null || slots.isEmpty()) return;
+        long now = clock.instant().getEpochSecond();
+        for (int i = slots.size() - 1; i >= 0; i--) {
+            var slot = slots.get(i);
+            // Release only while our own reservation lease is still active and owned by this request.
+            if (now < slot.expiresAt() && cache.remove(slot.ownerKey()) != null) {
+                cache.remove(slot.key());
             }
         }
     }
@@ -94,49 +112,53 @@ final class PhoneOtp {
 
     // Each admitted request holds one distributed slot for its own full rolling window.
     boolean reserveSource(String realmId, String address, int maximum, int windowSeconds) {
-        return acquireSlot(sourceSlotPrefix(realmId, address), maximum, windowSeconds) != null;
+        return acquireSlot(sourceSlotPrefix(realmId, address), maximum, windowSeconds, Crypto.randomHex(8)) != null;
     }
 
     QuotaResult reserveQuota(String realmId, String phone, String source, QuotaPolicy policy) {
         if (source == null || source.isBlank()) {
             return new QuotaResult.Denied("source_window", policy.sourceWindowSeconds());
         }
-        var acquired = new ArrayList<String>(5);
+        String ownerId = Crypto.randomHex(8);
+        var acquired = new ArrayList<ReservedSlot>(5);
         String phoneHash = Crypto.sha256(realmId + "\n" + phone);
         String cooldownKey = "cn:otp:send:" + phoneHash;
-        if (!cache.putIfAbsent(cooldownKey, policy.cooldownSeconds())) {
+        var cooldown = acquireFixedKey(cooldownKey, policy.cooldownSeconds(), ownerId);
+        if (cooldown == null) {
             return new QuotaResult.Denied("phone_cooldown", policy.cooldownSeconds());
         }
-        acquired.add(cooldownKey);
+        acquired.add(cooldown);
 
-        String hourSlot = acquireSlot("cn:otp:phone-hour:" + phoneHash + ":", policy.maxPerPhoneHour(), 3600);
+        var hourSlot = acquireSlot("cn:otp:phone-hour:" + phoneHash + ":", policy.maxPerPhoneHour(), 3600, ownerId);
         if (hourSlot == null) {
-            releaseAll(acquired);
+            releaseSlots(cache, clock, acquired);
             return new QuotaResult.Denied("phone_hour", 3600);
         }
         acquired.add(hourSlot);
 
-        String daySlot = acquireSlot("cn:otp:phone-day:" + phoneHash + ":", policy.maxPerPhoneDay(), 86400);
+        var daySlot = acquireSlot("cn:otp:phone-day:" + phoneHash + ":", policy.maxPerPhoneDay(), 86400, ownerId);
         if (daySlot == null) {
-            releaseAll(acquired);
+            releaseSlots(cache, clock, acquired);
             return new QuotaResult.Denied("phone_day", 86400);
         }
         acquired.add(daySlot);
 
-        String sourceWindowSlot = acquireSlot(sourceSlotPrefix(realmId, source), policy.maxPerSourceWindow(), policy.sourceWindowSeconds());
+        var sourceWindowSlot = acquireSlot(sourceSlotPrefix(realmId, source), policy.maxPerSourceWindow(),
+                policy.sourceWindowSeconds(), ownerId);
         if (sourceWindowSlot == null) {
-            releaseAll(acquired);
+            releaseSlots(cache, clock, acquired);
             return new QuotaResult.Denied("source_window", policy.sourceWindowSeconds());
         }
         acquired.add(sourceWindowSlot);
 
-        String sourceDaySlot = acquireSlot("cn:otp:source-day:" + Crypto.sha256(realmId + "\n" + source) + ":", policy.maxPerSourceDay(), 86400);
+        var sourceDaySlot = acquireSlot("cn:otp:source-day:" + Crypto.sha256(realmId + "\n" + source) + ":",
+                policy.maxPerSourceDay(), 86400, ownerId);
         if (sourceDaySlot == null) {
-            releaseAll(acquired);
+            releaseSlots(cache, clock, acquired);
             return new QuotaResult.Denied("source_day", 86400);
         }
         acquired.add(sourceDaySlot);
-        return new QuotaResult.Admitted(new QuotaReservation(cache, acquired));
+        return new QuotaResult.Admitted(new QuotaReservation(cache, clock, acquired));
     }
 
     private String sourceSlotPrefix(String realmId, String address) {
@@ -144,19 +166,40 @@ final class PhoneOtp {
         return "cn:otp:source:" + Crypto.sha256(realmId + "\n" + address) + ":";
     }
 
-    private String acquireSlot(String prefix, int maximum, int windowSeconds) {
-        if (prefix == null) return null;
-        for (int i = 0; i < maximum; i++) {
-            String key = prefix + i;
-            if (cache.putIfAbsent(key, windowSeconds)) return key;
-        }
-        return null;
+    private ReservedSlot acquireFixedKey(String key, int windowSeconds, String ownerId) {
+        long now = clock.instant().getEpochSecond();
+        if (!cache.putIfAbsent(key, windowSeconds)) return null;
+        String ownerKey = key + ":o:" + ownerId;
+        cache.putIfAbsent(ownerKey, windowSeconds);
+        return new ReservedSlot(key, ownerKey, now + windowSeconds);
     }
 
-    private void releaseAll(List<String> keys) {
-        for (int i = keys.size() - 1; i >= 0; i--) {
-            cache.remove(keys.get(i));
+    private ReservedSlot acquireSlot(String prefix, int maximum, int windowSeconds, String ownerId) {
+        if (prefix == null) return null;
+        long now = clock.instant().getEpochSecond();
+        if (maximum <= 64) {
+            for (int i = 0; i < maximum; i++) {
+                var slot = acquireFixedKey(prefix + i, windowSeconds, ownerId);
+                if (slot != null) return slot;
+            }
+            return null;
         }
+        // Bounded O(log M) admission for large campus-NAT quotas using monotonic epoch-partitioned slots.
+        long epoch = now / windowSeconds;
+        String epochPrefix = prefix + "e" + epoch + ":";
+        int lo = 0;
+        int hi = maximum;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (cache.contains(epochPrefix + mid)) lo = mid + 1;
+            else hi = mid;
+        }
+        int limit = Math.min(maximum, lo + 16);
+        for (int i = lo; i < limit; i++) {
+            var slot = acquireFixedKey(epochPrefix + i, windowSeconds, ownerId);
+            if (slot != null) return slot;
+        }
+        return null;
     }
 
     Result verify(State state, String phone, String submitted) {

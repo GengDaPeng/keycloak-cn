@@ -93,6 +93,7 @@ class SmsContractTest {
             String path = exchange.getRequestURI().getPath();
             int status = switch (path) {
                 case "/bad" -> 400;
+                case "/request-timeout" -> 408;
                 case "/unavailable" -> 503;
                 case "/timeout" -> 504;
                 default -> 500;
@@ -102,9 +103,12 @@ class SmsContractTest {
             var bad = assertThrows(SmsDeliveryException.class,
                     () -> new WebhookSmsSender(server.uri("/bad"), "k").send(message()));
             assertEquals(SmsDeliveryException.Outcome.NOT_SENT, bad.outcome());
+            var reqTimeout = assertThrows(SmsDeliveryException.class,
+                    () -> new WebhookSmsSender(server.uri("/request-timeout"), "k").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, reqTimeout.outcome());
             var unavail = assertThrows(SmsDeliveryException.class,
                     () -> new WebhookSmsSender(server.uri("/unavailable"), "k").send(message()));
-            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, unavail.outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, unavail.outcome());
             var timeout = assertThrows(SmsDeliveryException.class,
                     () -> new WebhookSmsSender(server.uri("/timeout"), "k").send(message()));
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN, timeout.outcome());
@@ -112,11 +116,17 @@ class SmsContractTest {
                     () -> new WebhookSmsSender(server.uri("/err"), "k").send(message()));
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN, err.outcome());
         }
-        try (var server = new TestHttpServer(exchange ->
-                TestHttpServer.json(exchange, 200, "{\"Code\":\"isv.MOBILE_NUMBER_ILLEGAL\"}"))) {
+        try (var server = new TestHttpServer(exchange -> {
+            String body = exchange.getRequestURI().getPath().equals("/missing")
+                    ? "{\"Message\":\"ambiguous\"}" : "{\"Code\":\"isv.MOBILE_NUMBER_ILLEGAL\"}";
+            TestHttpServer.json(exchange, 200, body);
+        })) {
             var biz = assertThrows(SmsDeliveryException.class,
-                    () -> new AliyunSmsSender(server.uri("/"), "id", "sec", "sig", "tpl").send(message()));
+                    () -> new AliyunSmsSender(server.uri("/explicit"), "id", "sec", "sig", "tpl").send(message()));
             assertEquals(SmsDeliveryException.Outcome.NOT_SENT, biz.outcome());
+            var missing = assertThrows(SmsDeliveryException.class,
+                    () -> new AliyunSmsSender(server.uri("/missing"), "id", "sec", "sig", "tpl").send(message()));
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN, missing.outcome());
         }
     }
 

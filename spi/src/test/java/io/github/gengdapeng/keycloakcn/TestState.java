@@ -16,16 +16,29 @@ final class TestState implements SingleUseObjectProvider {
     TestState(Clock clock) { this.clock = clock; }
     @Override public void put(String key, long seconds, Map<String, String> value) { entries.put(key, value); }
     @Override public Map<String, String> get(String key) { return entries.get(key); }
-    @Override public Map<String, String> remove(String key) { return entries.remove(key); }
+    @Override public synchronized Map<String, String> remove(String key) {
+        purgeIfExpired(key);
+        slotExpiry.remove(key);
+        return entries.remove(key);
+    }
     @Override public boolean replace(String key, Map<String, String> value) { return entries.replace(key, value) != null; }
     @Override public synchronized boolean putIfAbsent(String key, long seconds) {
-        long now = clock.instant().getEpochSecond();
-        if (slotExpiry.getOrDefault(key, Long.MAX_VALUE) <= now) entries.remove(key);
+        purgeIfExpired(key);
         if (entries.putIfAbsent(key, Map.of()) != null) return false;
-        slotExpiry.put(key, now + seconds);
+        slotExpiry.put(key, clock.instant().getEpochSecond() + seconds);
         return true;
     }
-    @Override public boolean contains(String key) { return entries.containsKey(key); }
+    @Override public synchronized boolean contains(String key) {
+        purgeIfExpired(key);
+        return entries.containsKey(key);
+    }
+    private void purgeIfExpired(String key) {
+        long now = clock.instant().getEpochSecond();
+        if (slotExpiry.getOrDefault(key, Long.MAX_VALUE) <= now) {
+            entries.remove(key);
+            slotExpiry.remove(key);
+        }
+    }
     @Override public void close() {}
 
     static final class Time extends Clock {

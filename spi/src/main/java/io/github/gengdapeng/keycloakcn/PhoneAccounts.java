@@ -19,7 +19,8 @@ final class PhoneAccounts {
 
     PhoneAccounts(KeycloakSession session, RealmModel realm, String attribute) {
         if (!attribute.matches("[a-zA-Z][a-zA-Z0-9_]{0,63}") || List.of(
-                VERIFIED, PhoneNumberStore.REVISION, "username", "email", "firstName", "lastName", "emailVerified", "enabled").contains(attribute)) {
+                VERIFIED, PhoneNumberStore.REVISION, PhoneNumberStore.OPERATION,
+                "username", "email", "firstName", "lastName", "emailVerified", "enabled").contains(attribute)) {
             throw new IllegalArgumentException("Invalid phone attribute");
         }
         this.session = session;
@@ -32,12 +33,12 @@ final class PhoneAccounts {
 
     static void requireProtected(UPConfig profile, String name) {
         var managed = profile.getAttributes() == null ? null : profile.getAttribute(name);
-        boolean revision = PhoneNumberStore.REVISION.equals(name);
+        boolean internalReadOnly = PhoneNumberStore.REVISION.equals(name) || PhoneNumberStore.OPERATION.equals(name);
         var policy = profile.getUnmanagedAttributePolicy();
         boolean writable = managed == null
-                ? policy == UPConfig.UnmanagedAttributePolicy.ENABLED || (revision && policy == UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT)
+                ? policy == UPConfig.UnmanagedAttributePolicy.ENABLED || (internalReadOnly && policy == UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT)
                 : managed.getPermissions() != null && managed.getPermissions().getEdit() != null
-                        && (managed.getPermissions().getEdit().contains("user") || (revision && !managed.getPermissions().getEdit().isEmpty()));
+                        && (managed.getPermissions().getEdit().contains("user") || (internalReadOnly && !managed.getPermissions().getEdit().isEmpty()));
         if (writable) throw new IllegalArgumentException("Phone attributes must be protected from profile edits");
     }
 
@@ -92,7 +93,9 @@ final class PhoneAccounts {
     }
 
     void requireProtectedRevision() {
-        requireProtected(session.getProvider(UserProfileProvider.class).getConfiguration(), PhoneNumberStore.REVISION);
+        var profile = session.getProvider(UserProfileProvider.class).getConfiguration();
+        requireProtected(profile, PhoneNumberStore.REVISION);
+        requireProtected(profile, PhoneNumberStore.OPERATION);
     }
 
     UserModel register(String phone) {
