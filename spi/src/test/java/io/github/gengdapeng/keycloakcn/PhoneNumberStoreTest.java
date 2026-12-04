@@ -1,7 +1,21 @@
 package io.github.gengdapeng.keycloakcn;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
+import java.sql.Connection;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import org.hibernate.Session;
+import org.hibernate.jdbc.ReturningWork;
 import org.junit.jupiter.api.Test;
+import org.keycloak.connections.jpa.JpaConnectionProvider;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.RealmModel;
+import org.keycloak.models.UserModel;
 import org.keycloak.models.jpa.entities.UserAttributeEntity;
 import org.keycloak.models.jpa.entities.UserEntity;
 
@@ -46,5 +60,59 @@ class PhoneNumberStoreTest {
         add(PhoneNumberStore.REVISION, "rev-1");
         add(PhoneNumberStore.REVISION, "rev-2");
         assertNull(PhoneNumberStore.snapshot(user, "mobile"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void operationReceiptsHandleLongPipeClientIdsAndRetainMoreThan32ActiveReceipts() {
+        var session = mock(KeycloakSession.class);
+        var realm = mock(RealmModel.class);
+        var jpa = mock(JpaConnectionProvider.class);
+        var em = mock(EntityManager.class);
+        var query = mock(TypedQuery.class, withSettings().defaultAnswer(RETURNS_SELF));
+        var target = mock(UserModel.class);
+        var stored = new ArrayList<String>();
+
+        when(realm.getId()).thenReturn("realm-1");
+        when(session.getProvider(JpaConnectionProvider.class)).thenReturn(jpa);
+        when(jpa.getEntityManager()).thenReturn(em);
+        when(em.createQuery(anyString(), eq(String.class))).thenReturn(query);
+        when(query.getResultList()).thenAnswer(call -> List.copyOf(stored));
+        doAnswer(call -> {
+            stored.clear();
+            stored.addAll(call.getArgument(1));
+            return null;
+        }).when(target).setAttribute(eq(PhoneNumberStore.OPERATION), anyList());
+
+        var store = new PhoneNumberStore(session, realm, "phone_number");
+        String longPipeClient = "bff|pipe|" + "x".repeat(260);
+        long now = Instant.now().getEpochSecond();
+        for (int i = 0; i < 35; i++) {
+            assertTrue(store.recordOperation(target, "sub-1", longPipeClient, "op_num_" + i,
+                    String.format("%032x", i), now + i));
+        }
+        // All 35 recent receipts are retained, all under 255 chars, and the 1st receipt is still readable and deduplicated!
+        assertEquals(35, stored.size());
+        assertTrue(stored.stream().allMatch(v -> v.length() < 255));
+        var first = store.readOperation("sub-1", longPipeClient, "op_num_0");
+        assertNotNull(first);
+        assertEquals(String.format("%032x", 0), first.phoneRev());
+        assertFalse(store.recordOperation(target, "sub-1", longPipeClient, "op_num_0", "f".repeat(32), now + 100));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void passwordActionLockRequiresReadCommittedIsolation() {
+        var session = mock(KeycloakSession.class);
+        var realm = mock(RealmModel.class);
+        var jpa = mock(JpaConnectionProvider.class);
+        var em = mock(EntityManager.class);
+        var hibernate = mock(Session.class);
+        when(session.getProvider(JpaConnectionProvider.class)).thenReturn(jpa);
+        when(jpa.getEntityManager()).thenReturn(em);
+        when(em.unwrap(Session.class)).thenReturn(hibernate);
+        when(hibernate.doReturningWork(any(ReturningWork.class))).thenReturn(Connection.TRANSACTION_REPEATABLE_READ);
+        assertThrows(IllegalArgumentException.class,
+                () -> PhoneNumberStore.lockPasswordActionAndHasPassword(session, realm, "sub-1"));
     }
 }

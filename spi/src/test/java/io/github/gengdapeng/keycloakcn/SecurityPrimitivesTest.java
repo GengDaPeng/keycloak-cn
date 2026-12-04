@@ -247,7 +247,7 @@ class SecurityPrimitivesTest {
         var second = otp.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, second);
 
-        // Delayed cleanup from A must NOT delete B's active cooldown or source slot!
+        // Even with atomic CAS remove invoked directly while B's slot is live, A's owner mismatch cannot delete B!
         firstRes.release();
         var third = otp.reserveQuota("realm-a", "13900001001", "10.0.0.1", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, third);
@@ -258,20 +258,51 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    void largeCampusNatQuotaUsesBoundedLogAdmission() {
+    void largePerPhoneLimitsStayStrictlyRollingAcrossHourBoundaries() {
+        var clock = new TestState.Time();
+        var cache = new TestState(clock);
+        var otp = new PhoneOtp(cache, clock);
+        // Set per-phone hourly limit > 64 (80) to prove per-phone limits NEVER reset on fixed hour boundaries
+        var policy = new PhoneOtp.QuotaPolicy(1, 80, 200, 500, 3600, 5000);
+        // Advance close to the next clock hour boundary (03:58:00Z)
+        clock.advance(3235);
+        for (int i = 0; i < 80; i++) {
+            var res = otp.reserveQuota("realm-a", "13900009999", "10.0.0.5", policy);
+            assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+            clock.advance(1);
+        }
+        // Advance past the 04:00:00Z hour boundary; all 80 sends are still within the rolling 3600s window!
+        clock.advance(120);
+        var denied = otp.reserveQuota("realm-a", "13900009999", "10.0.0.5", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, denied);
+        assertEquals("phone_hour", ((PhoneOtp.QuotaResult.Denied) denied).limitScope());
+    }
+
+    @Test
+    void largeCampusNatQuotaUsesO1BucketCounterWithIdempotentRefunds() {
         var clock = new TestState.Time();
         var cache = new TestState(clock);
         var otp = new PhoneOtp(cache, clock);
         var policy = new PhoneOtp.QuotaPolicy(1, 5, 10, 200, 3600, 50000);
-        // Simulate 200 distinct students behind one campus NAT IP; must admit all 200 and deny the 201st quickly
+        PhoneOtp.QuotaReservation firstRes = null;
         for (int i = 0; i < 200; i++) {
             String phone = String.format("139%08d", i);
             var res = otp.reserveQuota("realm-a", phone, "203.0.113.10", policy);
             assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, res);
+            if (i == 0) firstRes = ((PhoneOtp.QuotaResult.Admitted) res).reservation();
         }
         var denied = otp.reserveQuota("realm-a", "13999999999", "203.0.113.10", policy);
         assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, denied);
         assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) denied).limitScope());
+
+        // Refunding slot 0 reclaims capacity cleanly with zero holes; double refund is strictly idempotent!
+        firstRes.release();
+        PhoneOtp.releaseSlots(cache, clock, firstRes.slots());
+        var reclaimed = otp.reserveQuota("realm-a", "13999999998", "203.0.113.10", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, reclaimed);
+        var fullAgain = otp.reserveQuota("realm-a", "13999999997", "203.0.113.10", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, fullAgain);
+        assertEquals("source_window", ((PhoneOtp.QuotaResult.Denied) fullAgain).limitScope());
     }
 
     @Test

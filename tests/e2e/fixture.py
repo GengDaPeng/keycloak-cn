@@ -30,6 +30,7 @@ for username, phone, temporary in [
     ("app-unverified", "13900001703", False),
     ("sms-nopass", "13900001888", False),
     ("sms-nopass-sso", "13900001889", False),
+    ("sms-nopass-race", "13900001892", False),
     ("sec-member", "13900001890", False),
     ("sec-existing", "13900001891", False),
     ("viewer", "13900001014", False),

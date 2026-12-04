@@ -47,7 +47,7 @@ final class LoginSmsDelivery {
                     KeycloakModelUtils.runJobInTransaction(factory, worker -> {
                         var realm = worker.realms().getRealm(realmId);
                         if (realm == null || !realm.isEnabled() || Instant.now().getEpochSecond() >= expiresAt) {
-                            PhoneOtp.releaseSlots(worker.singleUseObjects(), Clock.systemUTC(), quotaSlots);
+                            PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
                             return;
                         }
                         worker.getContext().setRealm(realm);
@@ -58,11 +58,11 @@ final class LoginSmsDelivery {
                             if (ttl > 0) worker.singleUseObjects().putIfAbsent(receipt(message.requestId()), ttl);
                         } catch (SmsDeliveryException e) {
                             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                                PhoneOtp.releaseSlots(worker.singleUseObjects(), Clock.systemUTC(), quotaSlots);
+                                PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
                             }
                             LOG.warn("SMS login delivery rejected by gateway");
                         } catch (IllegalArgumentException e) {
-                            PhoneOtp.releaseSlots(worker.singleUseObjects(), Clock.systemUTC(), quotaSlots);
+                            PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots);
                             LOG.warn("SMS login delivery rejected by configuration");
                         } catch (IOException e) {
                             LOG.warn("SMS login delivery outcome unknown");
@@ -87,9 +87,9 @@ final class LoginSmsDelivery {
         try {
             if (factory != null) {
                 KeycloakModelUtils.runJobInTransaction(factory,
-                        worker -> PhoneOtp.releaseSlots(worker.singleUseObjects(), Clock.systemUTC(), quotaSlots));
+                        worker -> PhoneOtp.releaseSlots(PhoneOtp.quotaStore(worker), Clock.systemUTC(), quotaSlots));
             } else if (fallbackSession != null) {
-                PhoneOtp.releaseSlots(fallbackSession.singleUseObjects(), Clock.systemUTC(), quotaSlots);
+                PhoneOtp.releaseSlots(PhoneOtp.quotaStore(fallbackSession), Clock.systemUTC(), quotaSlots);
             }
         } catch (RuntimeException e) {
             LOG.warn("SMS login quota release could not complete");

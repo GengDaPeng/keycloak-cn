@@ -67,7 +67,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 | `maxSendsPerPhoneDay` | `cn_sms_max_sends_per_phone_day` | 同一手机号滚动 24 小时最多 10 次（1–200） |
 | `maxSendsPerIp` | `cn_sms_max_sends_per_ip` | 同一来源 IP 窗口内统一上限（默认 60 次，上限 10000），全发送入口共享 |
 | `ipWindowSeconds` | `cn_sms_ip_window_seconds` | 3600 秒，全发送入口统一默认窗口 |
-| `maxSendsPerIpDay` | `cn_sms_max_sends_per_ip_day` | 同一来源 IP 滚动/分桶 24 小时上限，默认不低于 200 次（上限 50000，O(log N) 准入），适配校园 NAT 出口 |
+| `maxSendsPerIpDay` | `cn_sms_max_sends_per_ip_day` | 同一来源 IP 滚动/分桶 24 小时上限，默认不低于 200 次（上限 50000，超过 64 时为 O(1) 原子分桶滑动窗口），适配校园 NAT 出口 |
 | `phoneAttribute` | `cn_sms_phone_attribute` | `phone_number` |
 | `allowRegistration` | `cn_sms_allow_registration` | `false` |
 | `requireConsent` | `cn_sms_require_consent` | `false`；平台部署设为 `true` 后强制要求外部留证，缺少 `consentEndpoint` 或 `consentSecret` 时严格 fail-closed 拒建号 |
@@ -136,9 +136,9 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 
 ### 平台受控账号安全接口（`cn-account-security`）与主体绑定 AIA
 
-私网 BFF 服务账号通过 `Authorization: Bearer <access_token>`（默认受众 `cn-account-security`，调用方白名单 `cn_account_security_clients` / `KC_CN_ACCOUNT_SECURITY_CLIENTS`，授权码浏览器目标客户端白名单 `cn_account_security_target_clients` 仅允许机密标准流客户端，严禁公网暴露）调用 `/realms/{realm}/cn-account-security`：
+私网 BFF 服务账号通过 `Authorization: Bearer <access_token>`（默认受众 `cn-account-security`，调用方白名单 `cn_account_security_clients` / `KC_CN_ACCOUNT_SECURITY_CLIENTS`，授权码浏览器目标客户端白名单 `cn_account_security_target_clients` 必填且仅允许显式列出的机密标准流客户端，严禁公网暴露）调用 `/realms/{realm}/cn-account-security`：
 
-- **两步短信换绑**：`POST /phone-change/old/send`（只读库内原号）→ `POST /phone-change/old/verify`（签发绑定 9 项上下文的单次 proof）→ `POST /phone-change/new/send`（发信前即锁定目标新号并校验唯一/频控）→ `POST /phone-change/new/confirm`（事务内锁行、核对 `cn_phone_rev` 与 `cn_phone_op` 去重、同事务持久写入号码、只读回执属性 `cn_phone_op` 与单条 `UPDATE_PROFILE` 审计）→ `GET /phone-change/operations/{operationId}?subject=...` 直接读取数据库持久回执。
+- **两步短信换绑**：`POST /phone-change/old/send`（只读库内原号）→ `POST /phone-change/old/verify`（签发绑定 9 项上下文的单次 proof）→ `POST /phone-change/new/send`（发信前即锁定目标新号并校验唯一/频控）→ `POST /phone-change/new/confirm`（事务内锁行、核对 `cn_phone_rev` 与 `cn_phone_op` 去重、同事务持久写入号码、只读多值回执属性 `cn_phone_op`（保留 30 天）与单条 `UPDATE_PROFILE` 审计）→ `GET /phone-change/operations/{operationId}?subject=...` 直接读取数据库持久回执。
 - **旧号不可用强密码复核兜底**：`POST /phone-change/password-reauth/prepare` 签发 `cn-phone-change-reauth:<ticketId>`（无密码账号返回 `409 password_not_configured`，非授权机密浏览器客户端返回 `403 target_client_forbidden`）→ 浏览器强制新鲜密码复核（绝不接受 SSO/短信）→ `POST /phone-change/password-reauth/exchange` 单次换取 proof 后仍须完成新号短信核验。
 - **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示、写盘与 `initiatedActionCanceled` 全链路单胜者校验 `subject` 与新鲜认证，并发首设密按主体加库锁重查凭据防 TOCTOU，并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}` 查询权威状态。
 - **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`。

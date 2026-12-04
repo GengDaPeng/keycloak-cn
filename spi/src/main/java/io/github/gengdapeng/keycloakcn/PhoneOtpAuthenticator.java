@@ -149,7 +149,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         if (!new LocalCaptchaService(cache).consume(scope(context), form.getFirst("challengeId"), form.getFirst("captcha"))) {
             return "cnCaptchaInvalid";
         }
-        var otp = new PhoneOtp(cache);
+        var otp = PhoneOtp.forSession(context.getSession());
         String realmId = context.getRealm().getId();
         var quota = PhoneOtp.QuotaPolicy.from(settings);
         var decision = otp.reserveQuota(realmId, phone, context.getConnection().getRemoteAddr(), quota);
@@ -200,7 +200,7 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         boolean needsInlineConsent = !externalConsent && owner.isEmpty() && allowRegistration && !confirmed;
         boolean needsExternalConsent = externalConsent && owner.isEmpty();
 
-        var otp = new PhoneOtp(context.getSession().singleUseObjects());
+        var otp = PhoneOtp.forSession(context.getSession());
         boolean delivered = LoginSmsDelivery.accepted(context.getSession(), issued.state().id());
         var result = otp.verify(issued.state(), phone, form.getFirst("otp"),
                 delivered && !needsInlineConsent && !needsExternalConsent);

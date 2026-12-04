@@ -140,46 +140,53 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
         var cache = session.singleUseObjects();
         var sms = caller.sms();
-        PhoneOtp.QuotaReservation reservation = null;
+        SmsSender sender;
+        int ttl;
+        int attempts;
+        PhoneOtp.QuotaPolicy quota;
         try {
-            var sender = SmsSenders.create(sms);
-            int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
-            int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            var quota = PhoneOtp.QuotaPolicy.from(sms);
-            var otp = new PhoneOtp(cache);
-            var decision = otp.reserveQuota(caller.realm().getId(), snapshot.phone(), source, quota);
-            if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
-                return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
-                        "retryAfterSeconds", denied.retryAfterSeconds()));
-            }
-            reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
-            String id = Crypto.randomHex(16);
-            String code = PhoneOtp.code();
-            var state = otp.create(id, snapshot.phone(), code, ttl, attempts);
+            sender = SmsSenders.create(sms);
+            ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
+            attempts = sms.integer("maxAttempts", 5, 1, 10);
+            quota = PhoneOtp.QuotaPolicy.from(sms);
+        } catch (IllegalArgumentException e) {
+            return failure(503, "unavailable");
+        }
+        var otp = PhoneOtp.forSession(session);
+        var decision = otp.reserveQuota(caller.realm().getId(), snapshot.phone(), source, quota);
+        if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
+        }
+        var reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
+        String id = Crypto.randomHex(16);
+        String code = PhoneOtp.code();
+        var state = otp.create(id, snapshot.phone(), code, ttl, attempts);
+        try {
             sender.send(new SmsSender.Message(id, snapshot.phone(), code, "phone-change-old", ttl));
-
-            String key = caller.oldOtpKey(subject, channel, loginRef, opId);
-            store.lockAppOtp(key, caller.client().getId());
-            var previous = cache.get(key);
-            if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
-            var data = new HashMap<>(PhoneOtp.encode(state));
-            data.put("oldPhone", snapshot.phone());
-            data.put("oldRev", snapshot.revision());
-            data.put("attribute", attribute(caller));
-            cache.put(key, ttl, data);
-            return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                if (reservation != null) reservation.release();
+                reservation.release();
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            if (reservation != null) reservation.release();
-            return failure(503, "unavailable");
+            reservation.release();
+            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
+
+        String key = caller.oldOtpKey(subject, channel, loginRef, opId);
+        store.lockAppOtp(key, caller.client().getId());
+        var previous = cache.get(key);
+        if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
+        var data = new HashMap<>(PhoneOtp.encode(state));
+        data.put("oldPhone", snapshot.phone());
+        data.put("oldRev", snapshot.revision());
+        data.put("attribute", attribute(caller));
+        cache.put(key, ttl, data);
+        return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
     }
 
     @POST
@@ -208,7 +215,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         if (data == null) return failure(401, "code_expired");
         if (!attribute(caller).equals(data.get("attribute"))) return failure(409, "phone_state_changed");
 
-        var otp = new PhoneOtp(cache);
+        var otp = PhoneOtp.forSession(session);
         var result = otp.verify(PhoneOtp.decode(data), data.get("oldPhone"), input.code(), true);
         switch (result) {
             case EXPIRED -> { return failure(401, "code_expired"); }
@@ -337,46 +344,44 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         if (accounts.unavailableTo(store, newPhone, subject)) return failure(409, "phone_unavailable");
 
         var sms = caller.sms();
-        PhoneOtp.QuotaReservation reservation = null;
-        boolean boundByThisCall = false;
         long remainingProof = Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond();
         if (remainingProof <= 0) return failure(403, "proof_invalid");
+        SmsSender sender;
+        int ttl;
+        int attempts;
+        PhoneOtp.QuotaPolicy quota;
         try {
-            var sender = SmsSenders.create(sms);
-            int ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
-            int attempts = sms.integer("maxAttempts", 5, 1, 10);
-            var quota = PhoneOtp.QuotaPolicy.from(sms);
-            var otp = new PhoneOtp(cache);
-            var decision = otp.reserveQuota(caller.realm().getId(), newPhone, source, quota);
-            if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
-                return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
-                        "retryAfterSeconds", denied.retryAfterSeconds()));
-            }
-            reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
-
-            // Persist target phone binding immediately BEFORE SMS dispatch so UNKNOWN timeouts retain the bound number.
-            if (bound.isEmpty()) {
-                var updatedProof = new HashMap<>(proof);
-                updatedProof.put("boundNewPhone", newPhone);
-                long bindTtl = remainingProof;
-                ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, bindTtl, updatedProof));
-                boundByThisCall = true;
-            }
-
-            String id = Crypto.randomHex(16);
-            String code = PhoneOtp.code();
-            var state = otp.create(id, newPhone, code, ttl, attempts);
+            sender = SmsSenders.create(sms);
+            ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
+            attempts = sms.integer("maxAttempts", 5, 1, 10);
+            quota = PhoneOtp.QuotaPolicy.from(sms);
+        } catch (IllegalArgumentException e) {
+            return failure(503, "unavailable");
+        }
+        var otp = PhoneOtp.forSession(session);
+        var decision = otp.reserveQuota(caller.realm().getId(), newPhone, source, quota);
+        if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
+        }
+        var reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
+        boolean boundByThisCall = false;
+        // Persist target phone binding immediately BEFORE SMS dispatch so UNKNOWN timeouts retain the bound number.
+        if (bound.isEmpty()) {
+            var updatedProof = new HashMap<>(proof);
+            updatedProof.put("boundNewPhone", newPhone);
+            long bindTtl = remainingProof;
+            ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, bindTtl, updatedProof));
+            boundByThisCall = true;
+        }
+        String id = Crypto.randomHex(16);
+        String code = PhoneOtp.code();
+        var state = otp.create(id, newPhone, code, ttl, attempts);
+        try {
             sender.send(new SmsSender.Message(id, newPhone, code, "phone-change-new", ttl));
-
-            String newOtpKey = caller.newOtpKey(proofToken, newPhone);
-            var previous = cache.get(newOtpKey);
-            if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
-            var encodedOtp = PhoneOtp.encode(state);
-            ActionTicketStore.writeImmediate(session, objects -> objects.put(newOtpKey, ttl, encodedOtp));
-            return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
-                if (reservation != null) reservation.release();
+                reservation.release();
                 if (boundByThisCall) {
                     long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
                     ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));
@@ -387,13 +392,20 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         } catch (IOException e) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
         } catch (IllegalArgumentException e) {
-            if (reservation != null) reservation.release();
+            reservation.release();
             if (boundByThisCall) {
                 long restoreTtl = Math.max(1, Long.parseLong(proof.get("expiresAt")) - Instant.now().getEpochSecond());
                 ActionTicketStore.writeImmediate(session, objects -> objects.put(proofKey, restoreTtl, new HashMap<>(proof)));
             }
-            return failure(503, "unavailable");
+            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
+        // Post-dispatch caching runs strictly outside the NOT_SENT refund/unbind handler.
+        String newOtpKey = caller.newOtpKey(proofToken, newPhone);
+        var previous = cache.get(newOtpKey);
+        if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
+        var encodedOtp = PhoneOtp.encode(state);
+        ActionTicketStore.writeImmediate(session, objects -> objects.put(newOtpKey, ttl, encodedOtp));
+        return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
     }
 
     @POST
@@ -409,6 +421,10 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         String newPhone = phone(input.newPhone());
 
         var accounts = accounts(caller);
+        var store = accounts.store();
+        if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
+            return failure(409, "operation_already_completed");
+        }
         var cache = session.singleUseObjects();
         String proofKey = caller.proofKey(proofToken);
         var preProof = loadProof(cache, proofKey, caller, subject, channel, loginRef, opId);
@@ -419,7 +435,6 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         String newOtpKey = caller.newOtpKey(proofToken, newPhone);
         if (cache.get(newOtpKey) == null) return failure(401, "code_expired");
 
-        var store = accounts.store();
         var current = store.lockForConfirm(subject, newPhone);
         if (current == null) return failure(403, "account_unavailable");
         if (store.readOperation(subject, caller.client().getClientId(), opId) != null) {
@@ -437,7 +452,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
         var otpData = cache.get(newOtpKey);
         if (otpData == null) return failure(401, "code_expired");
-        var otp = new PhoneOtp(cache);
+        var otp = PhoneOtp.forSession(session);
         var verifyResult = otp.verify(PhoneOtp.decode(otpData), newPhone, input.code(), true);
         switch (verifyResult) {
             case EXPIRED -> { return failure(401, "code_expired"); }
@@ -626,10 +641,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             throw new WebApplicationException(failure(403, "target_client_forbidden"));
         }
         String allowed = caller.policy().get("targetClients", "");
-        boolean permitted = allowed.isBlank()
-                ? caller.client().getClientId().equals(id)
-                : Arrays.stream(allowed.split(",")).map(String::strip).anyMatch(id::equals);
-        if (!permitted) {
+        if (Arrays.stream(allowed.split(",")).map(String::strip).noneMatch(id::equals)) {
             throw new WebApplicationException(failure(403, "target_client_forbidden"));
         }
         return id;

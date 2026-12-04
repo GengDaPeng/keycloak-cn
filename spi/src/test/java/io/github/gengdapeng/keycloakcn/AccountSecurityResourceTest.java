@@ -295,13 +295,15 @@ class AccountSecurityResourceTest {
         assertEquals("COMPLETED", status.get("status"));
         assertEquals(newRev, status.get("phoneRev"));
 
-        // Duplicate operationId is rejected even with a brand-new flow
+        // Duplicate operationId is rejected consistently on both old/send AND direct retry of new/confirm!
         assertEquals(Map.of("error", "operation_already_completed"),
                 body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "APP", LOGIN_REF, OP_ID, "10.0.0.1")), 409));
+        assertEquals(Map.of("error", "operation_already_completed"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 409));
 
-        // Replay of consumed proof is rejected
+        // Replay of consumed proof under a different operationId is rejected with 403 proof_invalid
         assertEquals(Map.of("error", "proof_invalid"),
-                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, OP_ID, proofToken, NEW_PHONE, newCode)), 403));
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "APP", LOGIN_REF, "op_other_replay", proofToken, NEW_PHONE, newCode)), 403));
     }
 
     @Test void step2BindsTargetBeforeDispatchRetainsOnUnknownAndClearsOnNotSent() throws Exception {
@@ -369,6 +371,12 @@ class AccountSecurityResourceTest {
                 body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
                         SUBJECT, "jwxt-web", "WEB", LOGIN_REF, OP_ID)), 403));
         when(browserClient.isPublicClient()).thenReturn(false);
+        config.remove("cn_account_security_target_clients");
+        when(client.isStandardFlowEnabled()).thenReturn(true);
+        when(realm.getClientByClientId("bff")).thenReturn(client);
+        assertEquals(Map.of("error", "target_client_forbidden"),
+                body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(
+                        SUBJECT, "bff", "WEB", LOGIN_REF, OP_ID)), 403));
         config.put("cn_account_security_target_clients", "other-browser");
         assertEquals(Map.of("error", "target_client_forbidden"),
                 body(() -> api.preparePasswordReauth(new AccountSecurityResource.PasswordReauthPrepareInput(

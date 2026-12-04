@@ -1124,18 +1124,21 @@ async function verifyWave2AccountSecurityAndConsent() {
     const opReceipt = await sec("phone-change/operations/" + op1 + "?subject=" + encodeURIComponent(secMemberSub));
     assert.equal(opReceipt.status, "COMPLETED");
     assert.equal(opReceipt.phoneRev, done1.phoneRev);
-    // Duplicate operationId rejected; replay rejected; exactly 1 persisted UPDATE_PROFILE event
+    // Immediately after success: assert persisted UPDATE_PROFILE event count === 1
+    const immediateOp1Events = await opEvents(op1);
+    assert.equal(immediateOp1Events.length, 1);
+    assert.equal(immediateOp1Events[0].details.cn_verification_method, "OLD_PHONE_SMS");
+    assert.equal(immediateOp1Events[0].details.cn_phone_rev, done1.phoneRev);
+    // Duplicate operationId rejected consistently on BOTH old/send AND direct retry of new/confirm!
     assert.equal((await sec("phone-change/old/send", {
       subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1, source: "10.0.1.1",
     }, 409)).error, "operation_already_completed");
-    await sec("phone-change/new/confirm", {
+    assert.equal((await sec("phone-change/new/confirm", {
       subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: op1,
       proofToken, newPhone: "13900001860", code: newSms.code,
-    }, 403);
-    const persistedOp1Events = await opEvents(op1);
-    assert.equal(persistedOp1Events.length, 1);
-    assert.equal(persistedOp1Events[0].details.cn_verification_method, "OLD_PHONE_SMS");
-    assert.equal(persistedOp1Events[0].details.cn_phone_rev, done1.phoneRev);
+    }, 409)).error, "operation_already_completed");
+    // After replay attempts: persisted UPDATE_PROFILE event count STILL === 1
+    assert.equal((await opEvents(op1)).length, 1);
     await token(oidc, {
       client_id: "jwxt-browser", client_secret: browserSecret,
       grant_type: "refresh_token", refresh_token: sessionBeforeChange.refresh_token,
@@ -1286,7 +1289,46 @@ async function verifyWave2AccountSecurityAndConsent() {
     const hijackStatus = await sec("password-action/tickets/" + prepHijack.ticketId);
     assert.equal(hijackStatus.status, "FAILED");
     assert.equal(hijackStatus.reason, "subject_mismatch");
-    pass("subject-bound UPDATE_PASSWORD AIA verifies existing-password update, AIA cancellation, passwordless first-set (fresh and SSO fixed-phone SMS), and cross-subject SSO hijack block");
+
+    // 5f. Concurrent two-ticket first-password race on real PostgreSQL (READ COMMITTED + advisory lock + CredentialEntity count):
+    // Two distinct SMS-authenticated passwordless tickets submitted concurrently -> ONLY ONE may reach COMPLETED!
+    const [raceUser] = await phoneUsers("13900001892");
+    const prepRace1 = await sec("password-action/prepare", {
+      subject: raceUser.id, targetClientId: "jwxt-browser", channel: "WEB", platformLoginRef: loginRef, operationId: "op_pwd_race_1",
+    });
+    const prepRace2 = await sec("password-action/prepare", {
+      subject: raceUser.id, targetClientId: "jwxt-browser", channel: "WEB", platformLoginRef: loginRef, operationId: "op_pwd_race_2",
+    });
+    const raceFlow1 = await begin({ ...browserClient, action: prepRace1.action });
+    await sendSms(raceFlow1.page, "13900001892");
+    await submitCode(raceFlow1.page, (await sms("13900001892")).code);
+    await visible(raceFlow1.page, "#kc-passwd-update-form");
+    await new Promise(resolve => setTimeout(resolve, 2200));
+    const raceFlow2 = await begin({ ...browserClient, action: prepRace2.action });
+    await sendSms(raceFlow2.page, "13900001892");
+    await submitCode(raceFlow2.page, (await sms("13900001892")).code);
+    await visible(raceFlow2.page, "#kc-passwd-update-form");
+    await raceFlow1.page.locator("#password-new").fill(password + "-race1");
+    await raceFlow1.page.locator("#password-confirm").fill(password + "-race1");
+    await raceFlow2.page.locator("#password-new").fill(password + "-race2");
+    await raceFlow2.page.locator("#password-confirm").fill(password + "-race2");
+    await Promise.all([
+      raceFlow1.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click(),
+      raceFlow2.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click(),
+    ]);
+    await Promise.all([
+      raceFlow1.page.waitForURL(url => url.pathname === "/app"),
+      raceFlow2.page.waitForURL(url => url.pathname === "/app"),
+    ]);
+    await raceFlow1.context.close();
+    await raceFlow2.context.close();
+    const raceStatuses = [
+      await sec("password-action/tickets/" + prepRace1.ticketId),
+      await sec("password-action/tickets/" + prepRace2.ticketId),
+    ];
+    assert.deepEqual(raceStatuses.map(s => s.status).sort(), ["COMPLETED", "FAILED"]);
+    assert.equal(raceStatuses.find(s => s.status === "FAILED").reason, "reauth_required");
+    pass("subject-bound UPDATE_PASSWORD AIA verifies existing-password update, AIA cancellation, passwordless first-set (fresh, SSO fixed-phone SMS, and concurrent 2-ticket race), and cross-subject SSO hijack block");
 
     // 6. 5A SMS quota delivery semantics: 400=NOT_SENT releases quota; 503/504=UNKNOWN retains quota
     await realmSettings({ cn_sms_max_sends_per_ip: "1", cn_sms_send_cooldown_seconds: "60" });

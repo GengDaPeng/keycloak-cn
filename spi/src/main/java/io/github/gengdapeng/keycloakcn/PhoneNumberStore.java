@@ -23,7 +23,7 @@ import org.keycloak.models.jpa.entities.UserEntity;
 final class PhoneNumberStore {
     static final String REVISION = "cn_phone_rev";
     static final String OPERATION = "cn_phone_op";
-    private static final int MAX_STORED_OPERATIONS = 32;
+    private static final long RECEIPT_RETENTION_SECONDS = 30L * 86400L;
     private final EntityManager em;
     private final String realmId;
     private final String attribute;
@@ -92,19 +92,20 @@ final class PhoneNumberStore {
     }
 
     OperationReceipt readOperation(String subject, String clientId, String operationId) {
-        String prefix = clientId + "|" + operationId + "|";
+        String digest = Crypto.sha256(clientId + "\n" + operationId);
+        String prefix = digest + ":";
         var values = em.createQuery("""
-                select a.value from UserAttributeEntity a
+                select coalesce(a.value, a.longValue) from UserAttributeEntity a
                 where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
                 """, String.class)
                 .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", OPERATION)
                 .getResultList();
         for (String raw : values) {
             if (raw != null && raw.startsWith(prefix)) {
-                String[] parts = raw.split("\\|", 4);
-                if (parts.length == 4) {
+                String[] parts = raw.split(":", 3);
+                if (parts.length == 3) {
                     try {
-                        return new OperationReceipt(subject, operationId, parts[2], Long.parseLong(parts[3]));
+                        return new OperationReceipt(subject, operationId, parts[1], Long.parseLong(parts[2]));
                     } catch (NumberFormatException ignored) {}
                 }
             }
@@ -114,22 +115,29 @@ final class PhoneNumberStore {
 
     boolean recordOperation(UserModel target, String subject, String clientId, String operationId,
                             String phoneRev, long completedAt) {
-        String prefix = clientId + "|" + operationId + "|";
+        String digest = Crypto.sha256(clientId + "\n" + operationId);
+        String prefix = digest + ":";
         var existing = em.createQuery("""
-                select a.value from UserAttributeEntity a
+                select coalesce(a.value, a.longValue) from UserAttributeEntity a
                 where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
                 """, String.class)
                 .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", OPERATION)
                 .getResultList();
+        long cutoff = completedAt - RECEIPT_RETENTION_SECONDS;
+        var retained = new ArrayList<String>(existing.size() + 1);
         for (String raw : existing) {
-            if (raw != null && raw.startsWith(prefix)) return false;
+            if (raw == null) continue;
+            if (raw.startsWith(prefix)) return false;
+            String[] parts = raw.split(":", 3);
+            if (parts.length == 3) {
+                try {
+                    if (Long.parseLong(parts[2]) >= cutoff) retained.add(raw);
+                } catch (NumberFormatException ignored) {}
+            }
         }
-        var updated = new ArrayList<String>(existing);
-        updated.add(prefix + phoneRev + "|" + completedAt);
-        while (updated.size() > MAX_STORED_OPERATIONS) {
-            updated.removeFirst();
-        }
-        target.setAttribute(OPERATION, updated);
+        // Fixed 109-char ASCII encoding (<255 bytes): sha256(clientId\nopId):phoneRev:completedAt.
+        retained.add(prefix + phoneRev + ":" + completedAt);
+        target.setAttribute(OPERATION, retained);
         return true;
     }
 
@@ -138,6 +146,10 @@ final class PhoneNumberStore {
         if (jpa == null) return false;
         var em = jpa.getEntityManager();
         if (em == null) return false;
+        int isolation = em.unwrap(Session.class).doReturningWork(Connection::getTransactionIsolation);
+        if (isolation != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new IllegalArgumentException("Password actions require READ COMMITTED");
+        }
         var dialect = em.getEntityManagerFactory().unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
         if (dialect instanceof PostgreSQLDialect) {
             em.createNativeQuery("select 1 from pg_advisory_xact_lock(hashtextextended(:lockKey, 0))", Integer.class)
