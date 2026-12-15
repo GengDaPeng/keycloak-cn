@@ -802,6 +802,77 @@ class AccountSecurityResourceTest {
         String oldCode2 = codes.getLast();
         assertNotEquals(oldCode1, oldCode2);
         assertNotNull(body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_04", oldCode2)), 200).get("proofToken"));
+
+        // Case 5: Lease takeover while new resend #2 is STILL mid-HTTP -> stalled resend #1 cannot publish over #2!
+        class MidHttpPause extends RuntimeException {}
+        clock.advance(3601);
+        dbPhone = OLD_PHONE;
+        dbRev = "rev-race-05";
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_05", "10.0.0.35")), 200);
+        String proof5 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_05", codes.getLast())), 200).get("proofToken");
+        String proofKey5 = "cn:phone-change:proof:" + Crypto.sha256(proof5);
+        String inflightKey5 = proofKey5 + ":inflight";
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_05", proof5, NEW_PHONE, "10.0.0.35")), 200);
+        String initialOtpId5 = cache.get(proofKey5).get("activeOtpId");
+        var sendCall5 = new java.util.concurrent.atomic.AtomicInteger();
+        var owner1Lease5 = new java.util.concurrent.atomic.AtomicReference<Map<String, String>>();
+        var owner2MidHttpProof5 = new java.util.concurrent.atomic.AtomicReference<Map<String, String>>();
+        doAnswer(inv -> {
+            if (sendCall5.incrementAndGet() == 1) {
+                owner1Lease5.set(Map.copyOf(cache.get(inflightKey5)));
+                cache.remove(inflightKey5);
+                clock.advance(61);
+                // Real resend #2 takes over the lease and claims sendLeaseOwner on proof BEFORE entering HTTP
+                assertThrows(MidHttpPause.class, () -> api.sendNew(
+                        new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_05", proof5, NEW_PHONE, "10.0.0.35")));
+                // Even if #1 had already passed ownsLease() before takeover, proof CAS ALONE must reject #1!
+                cache.put(inflightKey5, 30, owner1Lease5.get());
+                return null;
+            }
+            owner2MidHttpProof5.set(Map.copyOf(cache.get(proofKey5)));
+            throw new MidHttpPause();
+        }).when(sender).send(any());
+        clock.advance(61);
+        assertEquals(Map.of("error", "proof_busy"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_05", proof5, NEW_PHONE, "10.0.0.35")), 409));
+        // #2 mutated sendLeaseOwner/version mid-HTTP without publishing yet, and #1 did NOT overwrite activeOtpId!
+        assertEquals(owner2MidHttpProof5.get(), cache.get(proofKey5));
+        assertEquals(initialOtpId5, cache.get(proofKey5).get("activeOtpId"));
+        assertNotEquals(owner1Lease5.get().get("owner"), cache.get(proofKey5).get("sendLeaseOwner"));
+
+        // Case 6: First-bind NOT_SENT after lease takeover while #2 is mid-HTTP cannot clear boundNewPhone!
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+        clock.advance(86401);
+        dbPhone = OLD_PHONE;
+        dbRev = "rev-race-06";
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_06", "10.0.0.36")), 200);
+        String proof6 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_06", codes.getLast())), 200).get("proofToken");
+        String proofKey6 = "cn:phone-change:proof:" + Crypto.sha256(proof6);
+        String inflightKey6 = proofKey6 + ":inflight";
+        var sendCall6 = new java.util.concurrent.atomic.AtomicInteger();
+        var owner2Lease6 = new java.util.concurrent.atomic.AtomicReference<Map<String, String>>();
+        doAnswer(inv -> {
+            if (sendCall6.incrementAndGet() == 1) {
+                cache.remove(inflightKey6);
+                clock.advance(61);
+                assertThrows(MidHttpPause.class, () -> api.sendNew(
+                        new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_06", proof6, NEW_PHONE, "10.0.0.36")));
+                cache.put(inflightKey6, 30, owner2Lease6.get());
+                throw new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "late reject");
+            }
+            owner2Lease6.set(Map.copyOf(cache.get(inflightKey6)));
+            throw new MidHttpPause();
+        }).when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_06", proof6, NEW_PHONE, "10.0.0.36")), 503));
+        // boundNewPhone MUST remain bound and #2's lease MUST remain intact!
+        assertEquals(NEW_PHONE, cache.get(proofKey6).get("boundNewPhone"));
+        assertEquals(owner2Lease6.get(), cache.get(inflightKey6));
     }
 
     @Test void sendNewUsesInfinispanInflightMutexWithoutPgLock() throws Exception {

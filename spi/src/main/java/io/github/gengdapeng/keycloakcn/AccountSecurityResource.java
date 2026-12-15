@@ -414,11 +414,13 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                 return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
             }
 
-            // Record every distinct normalized target phone BEFORE any DB occupancy check so quota/NOT_SENT
-            // paths cannot bypass the per-proof 3-probe cap.
+            // Atomically claim sendLeaseOwner (and record distinct target phone probe BEFORE DB occupancy check)
+            // on the single versioned proof entry so lease takeover invalidates any stalled sender's CAS immediately.
             String phoneHash = Crypto.sha256(newPhone).substring(0, 16);
             var probed = parseProbedHashes(proof.get("probedHashes"));
             int probeCount = parseNonNegativeInt(proof.get("probeCount"), probed.size());
+            var claimedProof = nextVersion(proof);
+            claimedProof.put("sendLeaseOwner", inflightOwner.get("owner"));
             if (!probed.contains(phoneHash)) {
                 if (probeCount >= maxProbes) {
                     invalidateProof(quotaStore, proofKey, proof, remainingProof);
@@ -426,15 +428,14 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                 }
                 probed.add(phoneHash);
                 probeCount++;
-                var probedProof = nextVersion(proof);
-                probedProof.put("probeCount", Integer.toString(probeCount));
-                probedProof.put("probedHashes", String.join(",", probed));
-                if (!quotaStore.replace(proofKey, proof, probedProof, remainingProof)) {
-                    return quotaStore.get(proofKey + ":used") != null
-                            ? failure(403, "proof_invalid") : failure(409, "proof_busy");
-                }
-                proof = probedProof;
+                claimedProof.put("probeCount", Integer.toString(probeCount));
+                claimedProof.put("probedHashes", String.join(",", probed));
             }
+            if (!quotaStore.replace(proofKey, proof, claimedProof, remainingProof)) {
+                return isProofUsed(quotaStore, proofKey)
+                        ? failure(403, "proof_invalid") : failure(409, "proof_busy");
+            }
+            proof = claimedProof;
 
             // Perform all pre-send DB reads in a short read-only transaction to release JDBC connections before HTTP I/O.
             String expectedOldPhone = proof.get("oldPhone");
@@ -568,9 +569,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         long ttl = Math.max(1L, ttlSeconds);
         var used = nextVersion(expected);
         used.put("status", "USED");
-        if (!store.replace(proofKey, expected, used, ttl)) {
-            store.putIfAbsent(proofKey + ":used", Map.of("used", "1"), ttl);
-        }
+        store.replace(proofKey, expected, used, ttl);
     }
 
     private static void attachActiveOtp(Map<String, String> proof, PhoneOtp.State state) {
@@ -687,19 +686,26 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             case SUCCESS -> {}
         }
 
-        // Atomically consume the exact proof version whose activeOtp was verified.
+        // Atomically consume the proof only while the verified activeOtpId is still current.
+        // Retries if a concurrent resend merely claimed sendLeaseOwner without publishing a new OTP yet.
         long proofExpiresAt = Long.parseLong(proof.get("expiresAt"));
-        long consumeTtl = Math.max(1L, proofExpiresAt - Instant.now().getEpochSecond());
-        var consumedProof = nextVersion(proof);
-        consumedProof.put("status", "USED");
-        if (!quotaStore.replace(proofKey, proof, consumedProof, consumeTtl)) {
-            var latest = quotaStore.get(proofKey);
-            if (latest != null && !"USED".equals(latest.get("status"))
-                    && !Objects.equals(activeOtp.id(), latest.get("activeOtpId"))) {
-                return failure(401, "code_expired");
+        var candidate = proof;
+        boolean consumed = false;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long consumeTtl = Math.max(1L, proofExpiresAt - Instant.now().getEpochSecond());
+            var consumedProof = nextVersion(candidate);
+            consumedProof.put("status", "USED");
+            if (quotaStore.replace(proofKey, candidate, consumedProof, consumeTtl)) {
+                consumed = true;
+                break;
             }
-            return failure(403, "proof_invalid");
+            if (quotaStore.get(proofKey + ":used") != null) return failure(403, "proof_invalid");
+            var latest = quotaStore.get(proofKey);
+            if (latest == null || "USED".equals(latest.get("status"))) return failure(403, "proof_invalid");
+            if (!Objects.equals(activeOtp.id(), latest.get("activeOtpId"))) return failure(401, "code_expired");
+            candidate = latest;
         }
+        if (!consumed) return failure(409, "proof_busy");
 
         try {
             var target = user instanceof CachedUserModel cached ? cached.getDelegateForUpdate() : user;
