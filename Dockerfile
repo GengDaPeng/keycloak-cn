@@ -21,7 +21,7 @@ FROM ${PROVIDER_SOURCE} AS providers
 FROM quay.io/keycloak/keycloak:26.8.2 AS optimized
 ENV LIQUIBASE_ANALYTICS_ENABLED=false
 COPY --from=providers --chown=keycloak:keycloak /keycloak-cn-spi.jar /keycloak-cn-theme.jar /opt/keycloak/providers/
-RUN /opt/keycloak/bin/kc.sh build --db=postgres
+RUN /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true
 
 FROM quay.io/keycloak/keycloak:26.8.2
 ENV LIQUIBASE_ANALYTICS_ENABLED=false

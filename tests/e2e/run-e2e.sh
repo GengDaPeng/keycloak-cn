@@ -160,6 +160,9 @@ start_server() {
 
 # First boot the unchanged release image, deliberately passing the key but no fixture provider.
 start_server "$image" start --optimized --import-realm
+health=$(docker exec "$wire" curl -fsS --max-time 4 http://127.0.0.1:9000/health/ready)
+grep -q '"UP"' <<<"$health"
+echo "PASS --optimized management :9000/health/ready returned UP" | tee "$artifacts/health.log"
 node "$runner/browser.mjs" --production-captcha | tee "$artifacts/production-captcha.log"
 docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
