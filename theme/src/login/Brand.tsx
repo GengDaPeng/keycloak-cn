@@ -4,6 +4,11 @@ import type { I18n } from "./i18n";
 
 type Brand = Partial<Record<"name" | "subtitle" | "systemName" | "logoUrl" | "backgroundUrl", string>>;
 
+function isLoopbackHost(hostname: string) {
+    const lower = hostname.toLowerCase();
+    return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+}
+
 function imageUrl(value: unknown) {
     if (
         typeof value !== "string" ||
@@ -13,8 +18,17 @@ function imageUrl(value: unknown) {
     )
         return;
     try {
+        const isRelative = value.startsWith("/");
         const url = new URL(value, location.origin);
-        if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) return url.href;
+        if (url.username || url.password) return;
+        if (isRelative) {
+            if (url.origin === location.origin && (url.protocol === "https:" || url.protocol === "http:")) return url.href;
+            return;
+        }
+        if (url.protocol === "https:") return url.href;
+        if (url.protocol === "http:" && location.protocol !== "https:" && isLoopbackHost(url.hostname)) {
+            return url.href;
+        }
     } catch {
         /* Fall back to the bundled artwork. */
     }

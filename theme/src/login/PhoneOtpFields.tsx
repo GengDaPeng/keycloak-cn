@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -18,6 +19,8 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
     const consentError = action.fieldError("confirmRegistration");
     const [phone, setPhone] = useState(fixedPhone ? cnFixedPhoneMasked : cnPhone);
     const [seconds, setSeconds] = useState(cnCooldownSeconds);
+    const [submitted, setSubmitted] = useState(false);
+    const submittingRef = useRef(false);
     useEffect(() => {
         const duration = action.result?.cooldownSeconds ?? cnCooldownSeconds;
         setSeconds(duration);
@@ -32,8 +35,22 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
     }, [cnCooldownSeconds, action.result]);
     const cooling = (fixedPhone || phone.trim().replace(/^\+86/, "") === (action.result?.phone ?? cnPhone)) && seconds > 0;
     return (
-        <form id="cn-phone-login" className="flex flex-col gap-6" action={action.loginAction} method="post">
+        <form
+            id="cn-phone-login"
+            className="flex flex-col gap-6"
+            action={action.loginAction}
+            method="post"
+            onSubmit={(event) => {
+                if (submittingRef.current || action.busy) {
+                    event.preventDefault();
+                    return;
+                }
+                submittingRef.current = true;
+                flushSync(() => setSubmitted(true));
+            }}
+        >
             <input type="hidden" name="cnAuthMethod" value="sms" />
+            {submitted && <input type="hidden" name="intent" value="login" />}
             <CaptchaNotice action={action} i18n={i18n} initial={initialNotice} />
             <FieldGroup>
                 <Field data-invalid={!!phoneError || undefined}>
@@ -115,7 +132,7 @@ export function PhoneOtpFields({ kcContext, i18n, action, initialNotice }: Page<
                     </Field>
                 )}
                 <Field>
-                    <Button type="submit" name="intent" value="login" disabled={action.busy}>
+                    <Button type="submit" name="intent" value="login" disabled={submitted || action.busy}>
                         {fixedPhone ? msg("doContinue") : msg("doLogIn")}
                     </Button>
                 </Field>

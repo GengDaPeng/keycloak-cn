@@ -11,6 +11,12 @@ final class SmsSenders {
                     parseEndpoint(settings.get("endpoint", "https://dysmsapi.aliyuncs.com/")),
                     settings.required("accessKeyId"), settings.required("accessKeySecret"),
                     settings.required("signName"), settings.required("templateCode"));
+            case "tencent" -> new TencentSmsSender(
+                    parseEndpoint(settings.get("endpoint", TencentSmsSender.DEFAULT_ENDPOINT)),
+                    settings.get("region", TencentSmsSender.DEFAULT_REGION),
+                    settings.required("secretId"), settings.required("tencentSecretKey"),
+                    settings.required("sdkAppId"), settings.required("signName"),
+                    settings.required("templateId"));
             case "webhook" -> new WebhookSmsSender(parseEndpoint(settings.required("endpoint")), settings.required("webhookSecret"));
             case "disabled" -> throw new IllegalArgumentException("SMS delivery disabled");
             default -> ServiceLoader.load(SmsSenderFactory.class, SmsSenders.class.getClassLoader()).stream()

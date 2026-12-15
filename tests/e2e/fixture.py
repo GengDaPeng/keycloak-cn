@@ -47,6 +47,8 @@ for username, phone, temporary in [
 
 viewer = next(user for user in realm["users"] if user["username"] == "viewer")
 viewer["clientRoles"] = {"realm-management": ["view-realm"]}
+sec_member = next(user for user in realm["users"] if user["username"] == "sec-member")
+sec_member["realmRoles"] = ["offline_access"]
 realm["accessTokenLifespan"] = 900
 realm["smtpServer"] = {"host": "mock", "port": "1025", "from": "identity@example.test"}
 realm["webAuthnPolicyPasswordlessPasskeysEnabled"] = False

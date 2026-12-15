@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -22,6 +23,9 @@ export default function CnPhoneConsent({ kcContext, i18n }: Page<"cn-phone-conse
     } = kcContext;
     const { msg } = i18n;
     const [agreed, setAgreed] = useState(false);
+    const [pendingIntent, setPendingIntent] = useState<string | null>(null);
+    const submittingRef = useRef(false);
+    const clickedIntentRef = useRef<string>("consent_accept");
     const consentError = messagesPerField.getFirstError("consentAgreed");
     const topNotice = !consentError && message ? <Notice {...message} /> : null;
 
@@ -58,8 +62,24 @@ export default function CnPhoneConsent({ kcContext, i18n }: Page<"cn-phone-conse
                     </div>
                 </section>
             </div>
-            <form id="cn-phone-consent" className="flex flex-col gap-5" action={url.loginAction} method="post">
+            <form
+                id="cn-phone-consent"
+                className="flex flex-col gap-5"
+                action={url.loginAction}
+                method="post"
+                onSubmit={(event) => {
+                    if (submittingRef.current) {
+                        event.preventDefault();
+                        return;
+                    }
+                    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+                    const chosen = submitter?.value || clickedIntentRef.current;
+                    submittingRef.current = true;
+                    flushSync(() => setPendingIntent(chosen));
+                }}
+            >
                 <input type="hidden" name="cnAuthMethod" value="sms" />
+                {pendingIntent !== null && <input type="hidden" name="intent" value={pendingIntent} />}
                 <input type="hidden" name="registrationRef" value={cnRegistrationRef} />
                 <input type="hidden" name="termsVersion" value={cnTermsVersion} />
                 <input type="hidden" name="privacyVersion" value={cnPrivacyVersion} />
@@ -82,7 +102,16 @@ export default function CnPhoneConsent({ kcContext, i18n }: Page<"cn-phone-conse
                         <FieldError id="input-error-consentAgreed">{consentError}</FieldError>
                     </Field>
                     <Field className="flex flex-col gap-2">
-                        <Button id="cn-consent-accept" type="submit" name="intent" value="consent_accept">
+                        <Button
+                            id="cn-consent-accept"
+                            type="submit"
+                            name="intent"
+                            value="consent_accept"
+                            disabled={pendingIntent !== null}
+                            onClick={() => {
+                                clickedIntentRef.current = "consent_accept";
+                            }}
+                        >
                             {msg("cnConsentAccept")}
                         </Button>
                         <Button
@@ -92,6 +121,10 @@ export default function CnPhoneConsent({ kcContext, i18n }: Page<"cn-phone-conse
                             name="intent"
                             value="consent_decline"
                             formNoValidate
+                            disabled={pendingIntent !== null}
+                            onClick={() => {
+                                clickedIntentRef.current = "consent_decline";
+                            }}
                         >
                             {msg("cnConsentDecline")}
                         </Button>

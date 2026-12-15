@@ -99,6 +99,7 @@ class AppAuthResourceTest {
                 }));
         stores = mockConstruction(PhoneNumberStore.class, (store, unused) -> {
             when(store.verifiedLoginOwner("subject", PHONE)).thenAnswer(call -> localOwner);
+            when(store.readVerifiedLoginOwner("subject", PHONE)).thenAnswer(call -> localOwner);
             when(store.occupiedByOther(PHONE, null)).thenAnswer(call -> occupied);
             doAnswer(call -> {
                 if (flushError) throw new IllegalStateException("write failed");
@@ -238,10 +239,11 @@ class AppAuthResourceTest {
     }
 
     @Test void captchaScopeAndReplacementAfterReceipt() throws Exception {
+        matches(user);
         String id = "a".repeat(32);
         error(() -> send(PHONE, "one", null, null), 403, "captcha_required");
-        String key = LocalCaptchaService.key("app-auth\nrealm\nbff\none", id);
-        cache.put(key, 180, Map.of("hash", LocalCaptchaService.digest(id, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        String key = LocalCaptchaService.exclusiveKey("app-auth\nrealm\nbff\none");
+        cache.put(key, 180, Map.of("id", id, "hash", LocalCaptchaService.digest(id, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
         error(() -> send(PHONE, "two", id, "ABCDE"), 403, "captcha_required");
         var previous = install(300);
         assertEquals(Map.of("status", "SENT", "expiresIn", 300, "cooldownSeconds", 60),
@@ -282,6 +284,7 @@ class AppAuthResourceTest {
     }
 
     @Test void sourceAndPhoneLimitsAndGatewayFailure() throws Exception {
+        matches(user);
         config.put("cn_app_auth_captcha_policy", "never");
         config.put("cn_sms_max_sends_per_ip", "1");
         var previous = install(300);
@@ -301,6 +304,7 @@ class AppAuthResourceTest {
     }
 
     @Test void notSentFailureReleasesQuotaWhileUnknownRetainsQuota() throws Exception {
+        matches(user);
         config.put("cn_app_auth_captcha_policy", "never");
         config.put("cn_sms_max_sends_per_ip", "1");
         doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "gateway rejected"))
@@ -323,6 +327,7 @@ class AppAuthResourceTest {
     }
 
     @Test void notSentExhaustedCasRefundsAsynchronouslyViaProductionCaller() throws Exception {
+        config.put("cn_app_auth_allow_registration", "true");
         config.put("cn_app_auth_captcha_policy", "never");
         config.put("cn_sms_send_cooldown_seconds", "1");
         config.put("cn_sms_max_sends_per_ip", "2");
@@ -426,9 +431,18 @@ class AppAuthResourceTest {
             case "ambiguous" -> matches(user, user);
         }
         install(300);
-        if (reason.equals("ref")) error(() -> authenticate(CODE, "s", REF), 409, "phone_unavailable");
-        else error(() -> authenticate(CODE, "s", null), 403, "account_unavailable");
-        assertEquals(reason.equals("ambiguous"), cache.contains(KEY));
+        if (reason.equals("ambiguous")) {
+            // Wrong code must NOT reveal ambiguity before valid OTP proof
+            error(() -> authenticate("000000", "s", null), 401, "code_invalid");
+            error(() -> authenticate(CODE, "s", null), 403, "account_unavailable");
+            assertFalse(cache.contains(KEY));
+        } else if (reason.equals("ref")) {
+            error(() -> authenticate(CODE, "s", REF), 409, "phone_unavailable");
+            assertFalse(cache.contains(KEY));
+        } else {
+            error(() -> authenticate(CODE, "s", null), 403, "account_unavailable");
+            assertFalse(cache.contains(KEY));
+        }
         assertTrue(events.constructed().isEmpty());
     }
 
@@ -500,5 +514,201 @@ class AppAuthResourceTest {
         if (!reason.equals("flush")) verify(session.users(), never()).addUser(any(), anyString());
         assertTrue(events.constructed().isEmpty());
         error(() -> authenticate(CODE, "s", REF), 429, "code_limited");
+    }
+
+    @Test void silentSuppressionHidesAccountExistenceAndRejectsVerification() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        config.put("cn_sms_send_cooldown_seconds", "1");
+        config.put("cn_sms_max_sends_per_phone_hour", "10");
+
+        // 1. Unregistered with registration disabled -> 200 SENT, zero SMS sent, authenticate returns 401 code_invalid
+        var sentUnreg = call(() -> send(PHONE, "sup-1", null, null), 200).getEntity();
+        assertEquals(Map.of("status", "SENT", "expiresIn", 300, "cooldownSeconds", 1), sentUnreg);
+        verifyNoInteractions(sender);
+        assertEquals("true", cache.get(KEY).get("suppressed"));
+        error(() -> authenticate("000000", "sup-1", null), 401, "code_invalid");
+
+        // 2. Disabled, unverified, brute-force locked, local mismatch, and ambiguous accounts all suppress silently
+        clock.advance(2);
+        matches(user);
+        when(user.isEnabled()).thenReturn(false);
+        call(() -> send(PHONE, "sup-2", null, null), 200);
+        when(user.isEnabled()).thenReturn(true);
+
+        clock.advance(2);
+        when(user.getAttributeStream(PhoneAccounts.VERIFIED)).thenAnswer(c -> Stream.of("false"));
+        call(() -> send(PHONE, "sup-3", null, null), 200);
+        when(user.getAttributeStream(PhoneAccounts.VERIFIED)).thenAnswer(c -> Stream.of("true"));
+
+        clock.advance(2);
+        localOwner = false;
+        call(() -> send(PHONE, "sup-4", null, null), 200);
+        localOwner = true;
+
+        clock.advance(2);
+        matches(user, user);
+        call(() -> send(PHONE, "sup-5", null, null), 200);
+        verifyNoInteractions(sender);
+        assertEquals("true", cache.get(KEY).get("suppressed"));
+
+        // Even guessing the exact suppressed OTP code must return 401 code_invalid and clear cache
+        var suppressedState = new PhoneOtp(cache).create(Crypto.randomHex(16), PHONE, CODE, 300, 3);
+        var suppressedData = new HashMap<>(PhoneOtp.encode(suppressedState));
+        suppressedData.put("suppressed", "true");
+        cache.put(KEY, 300, suppressedData);
+        error(() -> authenticate(CODE, "sup-5", null), 401, "code_invalid");
+        assertFalse(cache.contains(KEY));
+    }
+
+    @Test void captchaRateLimitAndPreviousChallengeEviction() {
+        config.put("cn_app_auth_captcha_max_per_source", "3");
+        config.put("cn_app_auth_captcha_rate_window_seconds", "60");
+        String activeKey = LocalCaptchaService.exclusiveKey("app-auth\nrealm\nbff\nsrc-cap");
+        var first = (LocalCaptchaService.Challenge) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200).getEntity();
+        assertEquals(first.challengeId(), cache.get(activeKey).get("id"));
+
+        var second = (LocalCaptchaService.Challenge) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200).getEntity();
+        // Exclusive single-active key atomically replaces the previous challenge so first.challengeId() is immediately unusable
+        assertEquals(second.challengeId(), cache.get(activeKey).get("id"));
+        assertFalse(new LocalCaptchaService(cache, clock).consumeExclusive(cache, "app-auth\nrealm\nbff\nsrc-cap", first.challengeId(), "ABCDE"));
+
+        call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200);
+        @SuppressWarnings("unchecked")
+        var limited = (Map<String, Object>) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 429).getEntity();
+        assertEquals("rate_limited", limited.get("error"));
+        assertEquals("captcha_source", limited.get("limitScope"));
+    }
+
+    @Test void serviceAccountTargetIsSuppressedOnSendAndRejectedOnAuthenticate() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        var saTarget = mock(UserModel.class);
+        when(saTarget.getId()).thenReturn("sa-target");
+        when(saTarget.isEnabled()).thenReturn(true);
+        when(saTarget.isServiceAccount()).thenReturn(true);
+        when(saTarget.getAttributeStream(PhoneAccounts.DEFAULT_ATTRIBUTE)).thenAnswer(c -> Stream.of(PHONE));
+        when(saTarget.getAttributeStream(PhoneAccounts.VERIFIED)).thenAnswer(c -> Stream.of("true"));
+        matches(saTarget);
+
+        // Send silently suppresses service account target (zero SMS dispatched)
+        call(() -> send(PHONE, "sa-src", null, null), 200);
+        verifyNoInteractions(sender);
+        assertEquals("true", cache.get(KEY).get("suppressed"));
+
+        // Even with a pre-installed non-suppressed OTP, authenticate refuses to authenticate a service account
+        install(300);
+        error(() -> authenticate(CODE, "sa-src", null), 403, "account_unavailable");
+        assertTrue(events.constructed().isEmpty());
+    }
+
+    @Test void riskFreeSlotNotConsumedOnRateLimitAndRefundedOnNotSent() throws Exception {
+        matches(user);
+        config.put("cn_app_auth_captcha_policy", "risk");
+        config.put("cn_app_auth_captcha_free_sends", "1");
+        config.put("cn_sms_max_sends_per_ip", "1");
+
+        // NOT_SENT must refund BOTH quota AND risk free slot
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "rejected"))
+                .doNothing()
+                .when(sender).send(any());
+        assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "risk-src", null, null), 503).getEntity());
+        // Still succeeds without CAPTCHA because free slot was refunded!
+        call(() -> send(PHONE, "risk-src", null, null), 200);
+
+        // New source hitting shared phone cooldown gets 429 WITHOUT consuming its free slot!
+        @SuppressWarnings("unchecked")
+        var cd = (Map<String, Object>) call(() -> send(PHONE, "fresh-risk-src", null, null), 429).getEntity();
+        assertEquals("phone_cooldown", cd.get("limitScope"));
+        clock.advance(61);
+        // Free slot on fresh-risk-src was preserved and succeeds without CAPTCHA!
+        call(() -> send(PHONE, "fresh-risk-src", null, null), 200);
+    }
+
+    @Test void registrationRejectsServiceAccountAndContendedQuotaReturns503() {
+        when(session.users().getUserByUsername(realm, REF)).thenReturn(service);
+        error(() -> api.registration(REF), 404, "not_found");
+
+        config.put("cn_app_auth_captcha_policy", "never");
+        PhoneOtp.QuotaStore alwaysFailReplace = new PhoneOtp.QuotaStore() {
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public Map<String, String> get(String key) { return cache.get(key); }
+            @Override public boolean putIfAbsent(String key, Map<String, String> value, long ttl) {
+                if (key.startsWith("cn:otp:ph:")) return false;
+                return cache.putIfAbsent(key, value, ttl);
+            }
+            @Override public boolean replace(String key, Map<String, String> expected, Map<String, String> next, long ttl) { return false; }
+            @Override public boolean remove(String key, Map<String, String> expected) { return cache.remove(key, expected); }
+        };
+        class ContendedProvider implements SingleUseObjectProvider, PhoneOtp.QuotaStore {
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public void put(String k, long s, Map<String, String> v) { cache.put(k, s, v); }
+            @Override public Map<String, String> get(String k) { return cache.get(k); }
+            @Override public Map<String, String> remove(String k) { return cache.remove(k); }
+            @Override public boolean replace(String k, Map<String, String> v) { return cache.replace(k, v); }
+            @Override public boolean putIfAbsent(String k, long s) { return cache.putIfAbsent(k, s); }
+            @Override public boolean contains(String k) { return cache.contains(k); }
+            @Override public void close() {}
+            @Override public boolean putIfAbsent(String k, Map<String, String> v, long ttl) { return alwaysFailReplace.putIfAbsent(k, v, ttl); }
+            @Override public boolean replace(String k, Map<String, String> e, Map<String, String> n, long ttl) { return alwaysFailReplace.replace(k, e, n, ttl); }
+            @Override public boolean remove(String k, Map<String, String> e) { return alwaysFailReplace.remove(k, e); }
+        }
+        when(session.singleUseObjects()).thenReturn(new ContendedProvider());
+        assertEquals(Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"),
+                call(() -> send(PHONE, "contend-src", null, null), 503).getEntity());
+    }
+
+    @Test void concurrentResendDuringAuthenticatePreservesNewOtpAndRejectsSupersededCode() throws Exception {
+        matches(user);
+        config.put("cn_app_auth_captcha_policy", "never");
+        var sentCodes = new java.util.ArrayList<String>();
+        doAnswer(inv -> {
+            sentCodes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+
+        class ResendHookStore implements SingleUseObjectProvider, PhoneOtp.QuotaStore {
+            Runnable beforeRemoveKey;
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public void put(String k, long s, Map<String, String> v) { cache.put(k, s, v); }
+            @Override public Map<String, String> get(String k) { return cache.get(k); }
+            @Override public Map<String, String> remove(String k) { return cache.remove(k); }
+            @Override public boolean replace(String k, Map<String, String> v) { return cache.replace(k, v); }
+            @Override public boolean putIfAbsent(String k, long s) { return cache.putIfAbsent(k, s); }
+            @Override public boolean contains(String k) { return cache.contains(k); }
+            @Override public void close() {}
+            @Override public boolean putIfAbsent(String k, Map<String, String> v, long ttl) { return cache.putIfAbsent(k, v, ttl); }
+            @Override public boolean replace(String k, Map<String, String> e, Map<String, String> n, long ttl) { return cache.replace(k, e, n, ttl); }
+            @Override public boolean remove(String k, Map<String, String> e) {
+                if (KEY.equals(k) && beforeRemoveKey != null) {
+                    var hook = beforeRemoveKey;
+                    beforeRemoveKey = null;
+                    hook.run();
+                }
+                return cache.remove(k, e);
+            }
+        }
+        var hookStore = new ResendHookStore();
+        when(session.singleUseObjects()).thenReturn(hookStore);
+
+        call(() -> send(PHONE, "race-src", null, null), 200);
+        String code1 = sentCodes.getLast();
+
+        // Simulate a concurrent resend publishing code2 right after authenticate(code1) passes verify() and before cleanup
+        hookStore.beforeRemoveKey = () -> {
+            clock.advance(61);
+            call(() -> send(PHONE, "race-src", null, null), 200);
+        };
+        error(() -> authenticate(code1, "race-src", null), 401, "code_expired");
+        assertTrue(events.constructed().isEmpty());
+
+        // The newly sent code2 MUST still exist in cache and authenticate cleanly!
+        String code2 = sentCodes.getLast();
+        assertNotEquals(code1, code2);
+        assertNotNull(cache.get(KEY));
+        @SuppressWarnings("unchecked")
+        var authed = (Map<String, Object>) call(() -> authenticate(code2, "race-src", null), 200).getEntity();
+        assertEquals("AUTHENTICATED", authed.get("status"));
+        assertEquals(user.getId(), authed.get("subject"));
+        assertNull(cache.get(KEY));
     }
 }

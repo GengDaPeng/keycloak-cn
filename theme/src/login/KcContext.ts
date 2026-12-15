@@ -33,6 +33,7 @@ type KcContextExtensionPerPage = {
     "cn-local-captcha.ftl": Captcha;
     "login-update-password.ftl": {
         readonly cnPasswordMode?: "set" | "update";
+        readonly cnLogoutOtherSessions?: boolean;
     };
     "login-oid4vp.ftl": {
         crossDeviceQrCode?: string;

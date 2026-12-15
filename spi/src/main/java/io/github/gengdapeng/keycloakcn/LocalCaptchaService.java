@@ -71,6 +71,57 @@ public final class LocalCaptchaService {
                 && Crypto.equal(entry.get("hash"), digest(id, answer.strip().toUpperCase(Locale.ROOT)));
     }
 
+    /**
+     * Atomically publishes a single active challenge per scope so concurrent refreshes can never leave
+     * orphan verifiable challenges in the cache.
+     */
+    Challenge createExclusive(PhoneOtp.QuotaStore store, String scope, int ttlSeconds) {
+        String id = Crypto.randomHex(16);
+        String answer = GENERATOR.generate(id, ALPHABET, LENGTH);
+        if (answer == null || answer.length() != LENGTH || !answer.chars().allMatch(c -> ALPHABET.indexOf(c) >= 0)) {
+            throw new IllegalStateException("CAPTCHA generator returned an invalid code");
+        }
+        String image = render(answer);
+        String activeKey = exclusiveKey(scope);
+        Map<String, String> next = Map.of(
+                "id", id,
+                "hash", digest(id, answer),
+                "until", Long.toString(clock.instant().getEpochSecond() + ttlSeconds));
+        for (int attempt = 0; attempt < 32; attempt++) {
+            var existing = store.get(activeKey);
+            if (existing == null) {
+                if (store.putIfAbsent(activeKey, next, ttlSeconds)) {
+                    return new Challenge(id, image, ttlSeconds);
+                }
+            } else if (store.replace(activeKey, existing, next, ttlSeconds)) {
+                return new Challenge(id, image, ttlSeconds);
+            }
+        }
+        throw new IllegalStateException("Could not publish exclusive CAPTCHA challenge under contention");
+    }
+
+    /** Atomically consumes the sole active challenge for the scope only when its challengeId matches. */
+    boolean consumeExclusive(PhoneOtp.QuotaStore store, String scope, String id, String answer) {
+        if (id == null || !ID.matcher(id).matches()) return false;
+        String activeKey = exclusiveKey(scope);
+        var entry = store.get(activeKey);
+        if (entry == null || !id.equals(entry.get("id"))) return false;
+        if (!store.remove(activeKey, entry)) return false;
+        long until;
+        try {
+            until = Long.parseLong(entry.get("until"));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        if (clock.instant().getEpochSecond() >= until) return false;
+        return answer != null && answer.length() <= 12
+                && Crypto.equal(entry.get("hash"), digest(id, answer.strip().toUpperCase(Locale.ROOT)));
+    }
+
+    static String exclusiveKey(String scope) {
+        return "cn:captcha:active:" + Crypto.sha256(scope);
+    }
+
     static String key(String scope, String id) {
         return "cn:captcha:" + Crypto.sha256(scope + "\n" + id);
     }

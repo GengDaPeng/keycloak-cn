@@ -152,4 +152,57 @@ class PhoneNumberStoreTest {
         assertThrows(IllegalArgumentException.class,
                 () -> PhoneNumberStore.lockPasswordActionAndHasPassword(session, realm, "sub-1"));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void passwordOperationReceiptsPersistReadWithAndWithoutSubjectAndDeduplicate() {
+        var session = mock(KeycloakSession.class);
+        var realm = mock(RealmModel.class);
+        var jpa = mock(JpaConnectionProvider.class);
+        var em = mock(EntityManager.class);
+        var strQuery = mock(TypedQuery.class, withSettings().defaultAnswer(RETURNS_SELF));
+        var objQuery = mock(TypedQuery.class, withSettings().defaultAnswer(RETURNS_SELF));
+        var target = mock(UserModel.class);
+        var stored = new ArrayList<String>();
+
+        when(realm.getId()).thenReturn("realm-1");
+        when(session.getProvider(JpaConnectionProvider.class)).thenReturn(jpa);
+        when(jpa.getEntityManager()).thenReturn(em);
+        when(em.createQuery(anyString(), eq(String.class))).thenReturn(strQuery);
+        when(em.createQuery(anyString(), eq(Object[].class))).thenReturn(objQuery);
+        when(strQuery.getResultList()).thenAnswer(call -> List.copyOf(stored));
+        when(objQuery.getResultList()).thenAnswer(call -> stored.stream().map(v -> new Object[]{"sub-1", v}).toList());
+        doAnswer(call -> {
+            stored.clear();
+            stored.addAll(call.getArgument(1));
+            return null;
+        }).when(target).setAttribute(eq(PhoneNumberStore.PASSWORD_OPERATION), anyList());
+
+        long now = Instant.now().getEpochSecond();
+        String ticketId = "a".repeat(32);
+        PhoneNumberStore.recordPasswordOperation(session, realm, target, "sub-1", "bff-client", ticketId, "op_pwd_1", now, true);
+        assertEquals(1, stored.size());
+        assertTrue(stored.getFirst().length() < 255);
+
+        // Duplicate write for the same ticket is a no-op
+        PhoneNumberStore.recordPasswordOperation(session, realm, target, "sub-1", "bff-client", ticketId, "op_pwd_1", now + 5, false);
+        assertEquals(1, stored.size());
+
+        var store = new PhoneNumberStore(session, realm, "phone_number");
+        var withSubject = store.readPasswordOperation("bff-client", ticketId, "sub-1");
+        assertNotNull(withSubject);
+        assertEquals("sub-1", withSubject.subject());
+        assertEquals("op_pwd_1", withSubject.operationId());
+        assertEquals(now, withSubject.completedAt());
+        assertTrue(withSubject.logoutOtherSessions());
+
+        var withoutSubject = store.readPasswordOperation("bff-client", ticketId, null);
+        assertNotNull(withoutSubject);
+        assertEquals("sub-1", withoutSubject.subject());
+        assertEquals("op_pwd_1", withoutSubject.operationId());
+        assertTrue(withoutSubject.logoutOtherSessions());
+
+        // Different caller client cannot read another client's receipt
+        assertNull(store.readPasswordOperation("other-client", ticketId, "sub-1"));
+    }
 }
