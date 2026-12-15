@@ -13,6 +13,8 @@ import jakarta.ws.rs.ext.Provider;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import org.keycloak.events.EventBuilder;
@@ -44,10 +46,12 @@ public final class AppAuthResource implements RealmResourceProvider {
     public record AuthInput(String phone, String code, String source, String registrationRef) {}
 
     private record Caller(RealmModel realm, ClientModel client, CnSettings sms, boolean registration,
-                          String captchaPolicy, int freeSends, int windowSeconds) {
+                          String captchaPolicy, int freeSends, int windowSeconds,
+                          int captchaMaxPerSource, int captchaRateWindowSeconds) {
         String namespace() { return realm.getId() + "\n" + client.getClientId() + "\n"; }
         String scope(String source) { return "app-auth\n" + namespace() + source; }
         String otpKey(String phone) { return "cn:app-auth:otp:" + Crypto.sha256(namespace() + phone); }
+        String freeSlotPrefix(String source) { return "cn:app-auth:free:" + Crypto.sha256(scope(source)) + ":"; }
     }
 
     private Caller authorize() {
@@ -79,7 +83,9 @@ public final class AppAuthResource implements RealmResourceProvider {
             return new Caller(realm, client, new CnSettings("sms", Map.of(), realm),
                     settings.flag("allowRegistration", false), policy,
                     risk ? settings.integer("captchaFreeSends", 1, 0, 20) : 0,
-                    risk ? settings.integer("captchaWindowSeconds", 3600, 60, 86400) : 0);
+                    risk ? settings.integer("captchaWindowSeconds", 3600, 60, 86400) : 0,
+                    settings.integer("captchaMaxPerSource", 30, 1, 1000),
+                    settings.integer("captchaRateWindowSeconds", 60, 1, 3600));
         } catch (IllegalArgumentException e) {
             throw new WebApplicationException(failure(503, "unavailable"));
         }
@@ -104,12 +110,33 @@ public final class AppAuthResource implements RealmResourceProvider {
     public Response captcha(CaptchaInput input) {
         var caller = authorize();
         String source = source(input == null ? null : input.source());
+        String scope = caller.scope(source);
+        int captchaTtl;
         try {
-            return response(200, new LocalCaptchaService(session.singleUseObjects())
-                    .create(caller.scope(source), BrowserAuthenticator.captchaTtl(caller.sms())));
+            captchaTtl = BrowserAuthenticator.captchaTtl(caller.sms());
         } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }
+        String rateKey = "cn:captcha:rate:" + Crypto.sha256(scope);
+        var rateDecision = PhoneOtp.forSession(session).reserveRate(
+                rateKey, "captcha_source", caller.captchaMaxPerSource(), caller.captchaRateWindowSeconds());
+        if (rateDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
+        }
+        if (rateDecision instanceof PhoneOtp.QuotaResult.Contended) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
+        }
+        var cache = session.singleUseObjects();
+        var captchaService = new LocalCaptchaService(cache);
+        String latestKey = "cn:captcha:latest:" + Crypto.sha256(scope);
+        var previous = cache.get(latestKey);
+        if (previous != null) {
+            captchaService.consume(scope, previous.get("id"), null);
+        }
+        var challenge = captchaService.create(scope, captchaTtl);
+        cache.put(latestKey, captchaTtl, Map.of("id", challenge.challengeId()));
+        return response(200, challenge);
     }
 
     @POST
@@ -126,7 +153,9 @@ public final class AppAuthResource implements RealmResourceProvider {
         int attempts;
         PhoneOtp.QuotaPolicy quota;
         PhoneAccounts accounts;
+        String phoneAttr;
         try {
+            phoneAttr = sms.get("phoneAttribute", PhoneAccounts.DEFAULT_ATTRIBUTE);
             accounts = accounts(caller);
             sender = SmsSenders.create(sms);
             ttl = sms.integer("otpTtlSeconds", 300, 1, 900);
@@ -137,7 +166,16 @@ public final class AppAuthResource implements RealmResourceProvider {
         } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }
-        if (!acceptCaptcha(caller, source, input, cache)) return failure(403, "captcha_required");
+        boolean explicitCaptcha = present(input.challengeId()) || present(input.captcha());
+        if (explicitCaptcha) {
+            if (!new LocalCaptchaService(cache).consume(caller.scope(source), input.challengeId(), input.captcha())) {
+                return failure(403, "captcha_required");
+            }
+        } else if (caller.captchaPolicy().equals("always")) {
+            return failure(403, "captcha_required");
+        } else if (caller.captchaPolicy().equals("risk") && !hasAvailableFreeSlot(caller, source, cache)) {
+            return failure(403, "captcha_required");
+        }
         var otp = PhoneOtp.forSession(session);
         String realmId = caller.realm().getId();
         var decision = otp.reserveQuota(realmId, phone, source, quota);
@@ -145,43 +183,80 @@ public final class AppAuthResource implements RealmResourceProvider {
             return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
                     "retryAfterSeconds", denied.retryAfterSeconds()));
         }
+        if (decision instanceof PhoneOtp.QuotaResult.Contended) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
+        }
         reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
+        String claimedFreeSlotKey = null;
+        if (!explicitCaptcha && caller.captchaPolicy().equals("risk")) {
+            claimedFreeSlotKey = claimFreeSlot(caller, source, cache);
+            if (claimedFreeSlotKey == null) {
+                PhoneOtp.releaseWithRetry(session, reservation);
+                return failure(403, "captcha_required");
+            }
+        }
+
+        // Silent suppression check in a short read-only transaction so no JDBC connection is held across SMS HTTP I/O.
+        String denialReason = PhoneNumberStore.readShortTx(session, realmId, worker -> {
+            var workerRealm = worker.getContext().getRealm();
+            var workerAccounts = new PhoneAccounts(worker, workerRealm, phoneAttr);
+            var matches = workerAccounts.lookup(phone);
+            String denial = PhoneAccounts.deliveryDenial(matches, caller.registration());
+            if (denial == null && !matches.isEmpty()
+                    && !eligibleForSend(worker, workerRealm, workerAccounts.store(), matches.getFirst(), phone)) {
+                denial = "account_unavailable";
+            }
+            return denial;
+        });
+
         String id = Crypto.randomHex(16);
         String code = PhoneOtp.code();
         var state = otp.create(id, phone, code, ttl, attempts);
-        try {
-            sender.send(new SmsSender.Message(id, phone, code, "app-login", ttl));
-        } catch (SmsDeliveryException e) {
-            if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
+        if (denialReason == null) {
+            try {
+                SyncSmsDispatcher.send(sender, new SmsSender.Message(id, phone, code, "app-login", ttl));
+            } catch (SmsDeliveryException e) {
+                if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
+                    PhoneOtp.releaseWithRetry(session, reservation);
+                    if (claimedFreeSlotKey != null) cache.remove(claimedFreeSlotKey);
+                    return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
+                }
+                return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+            } catch (IOException e) {
+                return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+            } catch (IllegalArgumentException e) {
                 PhoneOtp.releaseWithRetry(session, reservation);
+                if (claimedFreeSlotKey != null) cache.remove(claimedFreeSlotKey);
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
-            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
-        } catch (IOException e) {
-            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
-        } catch (IllegalArgumentException e) {
-            PhoneOtp.releaseWithRetry(session, reservation);
-            return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
         }
         String key = caller.otpKey(phone);
         accounts.store().lockAppOtp(key, caller.client().getId());
         var previous = cache.get(key);
         if (previous != null) otp.invalidate(PhoneOtp.decode(previous));
-        cache.put(key, ttl, PhoneOtp.encode(state));
+        var encoded = new HashMap<>(PhoneOtp.encode(state));
+        if (denialReason != null) {
+            encoded.put("suppressed", "true");
+        }
+        cache.put(key, ttl, encoded);
         return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", quota.cooldownSeconds()));
     }
 
-    private boolean acceptCaptcha(Caller caller, String source, SendInput input, SingleUseObjectProvider cache) {
-        String scope = caller.scope(source);
-        if (present(input.challengeId()) || present(input.captcha())) {
-            return new LocalCaptchaService(cache).consume(scope, input.challengeId(), input.captcha());
-        }
-        if (!caller.captchaPolicy().equals("risk")) return caller.captchaPolicy().equals("never");
-        String prefix = "cn:app-auth:free:" + Crypto.sha256(scope) + ":";
+    private static boolean hasAvailableFreeSlot(Caller caller, String source, SingleUseObjectProvider cache) {
+        String prefix = caller.freeSlotPrefix(source);
         for (int slot = 0; slot < caller.freeSends(); slot++) {
-            if (cache.putIfAbsent(prefix + slot, caller.windowSeconds())) return true;
+            if (!cache.contains(prefix + slot)) return true;
         }
         return false;
+    }
+
+    private static String claimFreeSlot(Caller caller, String source, SingleUseObjectProvider cache) {
+        String prefix = caller.freeSlotPrefix(source);
+        for (int slot = 0; slot < caller.freeSends(); slot++) {
+            String key = prefix + slot;
+            if (cache.putIfAbsent(key, caller.windowSeconds())) return key;
+        }
+        return null;
     }
 
     @POST
@@ -201,14 +276,23 @@ public final class AppAuthResource implements RealmResourceProvider {
         store.lockAppOtp(key, caller.client().getId());
         var data = cache.get(key);
         if (data == null) return failure(401, "code_expired");
-        var matches = accounts.lookup(phone);
-        if (matches.size() > 1) return failure(403, "account_unavailable");
-        boolean precheck = matches.isEmpty() && caller.registration() && !hasRef;
+        boolean suppressed = "true".equals(data.get("suppressed"));
+        var matches = suppressed ? List.<UserModel>of() : accounts.lookup(phone);
+        boolean precheck = !suppressed && matches.isEmpty() && caller.registration() && !hasRef;
         var result = PhoneOtp.forSession(session).verify(PhoneOtp.decode(data), phone, input.code(), !precheck);
         switch (result) {
             case EXPIRED -> { return failure(401, "code_expired"); }
             case LOCKED -> { return failure(429, "code_limited"); }
             case INVALID -> { return failure(401, "code_invalid"); }
+            case SUCCESS -> {}
+        }
+        if (suppressed) {
+            cache.remove(key);
+            return failure(401, "code_invalid");
+        }
+        if (matches.size() > 1) {
+            cache.remove(key);
+            return failure(403, "account_unavailable");
         }
         if (precheck) return response(200, Map.of("status", "SIGNUP_REQUIRED"));
         if (!matches.isEmpty()) {
@@ -240,6 +324,15 @@ public final class AppAuthResource implements RealmResourceProvider {
         }
     }
 
+    private boolean eligibleForSend(KeycloakSession activeSession, RealmModel realm, PhoneNumberStore store,
+                                    UserModel user, String phone) {
+        if (!user.isEnabled() || !PhoneAccounts.verified(user)) return false;
+        if (realm.isBruteForceProtected()
+                && activeSession.getProvider(BruteForceProtector.class).isTemporarilyDisabled(activeSession, realm, user)) return false;
+        return !StorageId.isLocalStorage(user.getId()) || user.getFederationLink() != null
+                || store.readVerifiedLoginOwner(user.getId(), phone);
+    }
+
     private boolean eligible(RealmModel realm, PhoneNumberStore store, UserModel user, String phone) {
         if (!user.isEnabled() || !PhoneAccounts.verified(user)) return false;
         if (realm.isBruteForceProtected()
@@ -261,7 +354,8 @@ public final class AppAuthResource implements RealmResourceProvider {
         var caller = authorize();
         if (ref == null || !REF.matcher(ref).matches()) return failure(400, "registration_ref_invalid");
         var user = session.users().getUserByUsername(caller.realm(), ref);
-        return user == null ? failure(404, "not_found") : response(200, Map.of("subject", user.getId()));
+        return user == null || user.isServiceAccount()
+                ? failure(404, "not_found") : response(200, Map.of("subject", user.getId()));
     }
 
     private PhoneAccounts accounts(Caller caller) {

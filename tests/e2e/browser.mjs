@@ -587,7 +587,8 @@ async function verifyInputFocus(page, selector) {
   await input.focus();
   await page.waitForFunction(selector => {
     const input = document.querySelector(selector);
-    return input.matches(":focus-visible") && getComputedStyle(input).boxShadow.includes("0px 0px 0px 3px");
+    const ringHost = input.closest('[data-slot="input-group"]') ?? input;
+    return input.matches(":focus-visible") && getComputedStyle(ringHost).boxShadow.includes("0px 0px 0px 3px");
   }, selector);
   assert.notEqual(await input.evaluate(el => getComputedStyle(el).outlineStyle), "solid");
 }
@@ -725,13 +726,15 @@ async function verifyBrandSources() {
     const bad = "javascript:void(0)";
     await realmSettings({ cn_branding_logo_url: bad });
     assert.equal((await json(origin + "/realms/cn-example/cn-branding/config")).logoUrl, undefined);
+    await realmSettings({ cn_branding_logo_url: "http://evil.test/logo.png" });
+    assert.equal((await json(origin + "/realms/cn-example/cn-branding/config")).logoUrl, undefined);
     const unsafe = await begin();
-    await unsafe.page.route("**/cn-branding/config", route => route.fulfill({ json: { name: "URL test", logoUrl: bad } }));
+    await unsafe.page.route("**/cn-branding/config", route => route.fulfill({ json: { name: "URL test", logoUrl: "http://evil.test/logo.png" } }));
     await unsafe.page.reload();
     await text(unsafe.page, "#brand-name", /URL test/);
     assert.equal(await unsafe.page.locator("#brand-mark img").count(), 0);
     await unsafe.context.close();
-    pass("real cross-origin HTTPS logo loads only when Realm CSP permits, without Referer; server and browser reject javascript URLs");
+    pass("real cross-origin HTTPS logo loads only when Realm CSP permits, without Referer; server and browser reject javascript and public http URLs");
   } finally {
     await new Promise(resolve => server.close(resolve));
     await adminWrite("PUT", "", { browserSecurityHeaders: headers }, 204);
@@ -903,21 +906,35 @@ async function verifyAppAuth() {
 
     await realmSettings({ cn_app_auth_captcha_policy: "risk", cn_sms_max_sends_per_ip: "2" });
     const quotaSource = "app-quota";
-    await proof("13900001702", quotaSource);
+    // Inactive (13900001702) and unverified (13900001703) accounts must be silently suppressed:
+    // 200 SENT + quota consumed, ZERO real SMS dispatched, authenticate rejects with 401 code_invalid.
+    assert.deepEqual(await request("send", { phone: "13900001702", source: quotaSource }),
+      { status: "SENT", cooldownSeconds: 60, expiresIn: 300 });
     await request("send", { phone: "13900001703", source: quotaSource }, 403, "captcha_required");
-    const invalidUser = await proof("13900001703", quotaSource, await challenge(quotaSource));
+    assert.deepEqual(await request("send", { phone: "13900001703", source: quotaSource, ...await challenge(quotaSource) }),
+      { status: "SENT", cooldownSeconds: 60, expiresIn: 300 });
     await request("send", { phone: "13900001704", source: quotaSource, ...await challenge(quotaSource) }, 429, "rate_limited");
     // Independent free slot for the peer, same realm-wide source limit.
     await request("send", { phone: "13900001704", source: quotaSource }, 429, "rate_limited", peer);
-    await request("authenticate", { phone: "13900001702", code: (await sms("13900001702")).code, source: quotaSource },
-      403, "account_unavailable");
-    await request("authenticate", invalidUser, 403, "account_unavailable");
-    pass("app-auth risk quota per client/source, shared SMS source quota, inactive and unverified accounts rejected");
+    for (const suppressedPhone of ["13900001702", "13900001703"]) {
+      const box = await json(origin + "/mock/sms?phone=" + suppressedPhone, { headers: fixtureHeaders });
+      assert.equal(box, null, "suppressed phone must receive zero SMS: " + suppressedPhone);
+      await request("authenticate", { phone: suppressedPhone, code: "000000", source: quotaSource }, 401, "code_invalid");
+    }
+    pass("app-auth risk quota per client/source, shared SMS source quota, silent suppression hides inactive and unverified accounts");
 
     await realmSettings({ cn_app_auth_captcha_policy: "never" });
-    const disabled = await proof("13900001704", "disabled-registration");
-    await request("authenticate", disabled, 403, "registration_disabled");
-    await request("authenticate", disabled, 401, "code_expired");
+    // Unregistered with registration disabled is also silently suppressed (0 SMS, 401 code_invalid)
+    assert.deepEqual(await request("send", { phone: "13900001704", source: "disabled-registration" }),
+      { status: "SENT", cooldownSeconds: 60, expiresIn: 300 });
+    assert.equal(await json(origin + "/mock/sms?phone=13900001704", { headers: fixtureHeaders }), null);
+    await request("authenticate", { phone: "13900001704", code: "000000", source: "disabled-registration" }, 401, "code_invalid");
+    // TOCTOU: send while registration is enabled, then disable before authenticate -> 403 registration_disabled
+    await realmSettings({ cn_app_auth_allow_registration: "true" });
+    const toctouReg = await proof("13900001709", "toctou-reg");
+    await realmSettings({ cn_app_auth_allow_registration: "false" });
+    await request("authenticate", toctouReg, 403, "registration_disabled");
+    await request("authenticate", toctouReg, 401, "code_expired");
     await realmSettings({ cn_app_auth_allow_registration: "true" });
     const signup = await proof("13900001705", "new-signup");
     const ref = "AppSignup_01";
@@ -1204,12 +1221,19 @@ async function verifyWave2AccountSecurityAndConsent() {
     await existingPwdFlow.page.locator("#password").fill(password);
     await existingPwdFlow.page.locator("#kc-login").click();
     await visible(existingPwdFlow.page, "#kc-passwd-update-form");
+    await text(existingPwdFlow.page, "#kc-page-title", /修改登录密码/);
+    assert.equal(await existingPwdFlow.page.getByRole("checkbox").isChecked(), true);
     const secMemberNewPass = password + "-secchanged";
     await existingPwdFlow.page.locator("#password-new").fill(secMemberNewPass);
     await existingPwdFlow.page.locator("#password-confirm").fill(secMemberNewPass);
     await existingPwdFlow.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
     await exchange(existingPwdFlow);
-    assert.equal((await sec("password-action/tickets/" + prepExistingPwd.ticketId)).status, "COMPLETED");
+    const pwdStatus = await sec("password-action/tickets/" + prepExistingPwd.ticketId + "?subject=" + encodeURIComponent(secMemberSub));
+    assert.equal(pwdStatus.status, "COMPLETED");
+    assert.equal(pwdStatus.logoutOtherSessions, true);
+    const updatedSecMember = await adminGet("/users/" + secMemberSub);
+    assert.ok(Array.isArray(updatedSecMember.attributes?.cn_pwd_op) && updatedSecMember.attributes.cn_pwd_op.length >= 1,
+      "durable cn_pwd_op receipt must be persisted in PG");
 
     // 5b. Ordinary AIA cancellation invokes initiatedActionCanceled -> CANCELLED and non-reusable
     const prepCancel = await sec("password-action/prepare", {
@@ -1235,6 +1259,8 @@ async function verifyWave2AccountSecurityAndConsent() {
     await sendSms(setPwdFlow.page, "13900001888");
     await submitCode(setPwdFlow.page, (await sms("13900001888")).code);
     await visible(setPwdFlow.page, "#kc-passwd-update-form");
+    await text(setPwdFlow.page, "#kc-page-title", /设置登录密码/);
+    assert.equal(await setPwdFlow.page.getByRole("checkbox").isChecked(), false);
     const firstSetPass = password + "-firstset";
     await setPwdFlow.page.locator("#password-new").fill(firstSetPass);
     await setPwdFlow.page.locator("#password-confirm").fill(firstSetPass);
@@ -1266,6 +1292,8 @@ async function verifyWave2AccountSecurityAndConsent() {
     await partialAction(fixedSmsFlow.page, fixedSmsFlow.page.getByRole("button", { name: "获取验证码", exact: true }), "send");
     await submitCode(fixedSmsFlow.page, (await sms("13900001889")).code);
     await visible(fixedSmsFlow.page, "#kc-passwd-update-form");
+    await text(fixedSmsFlow.page, "#kc-page-title", /设置登录密码/);
+    assert.equal(await fixedSmsFlow.page.getByRole("checkbox").isChecked(), false);
     const ssoSetPass = password + "-ssoset";
     await fixedSmsFlow.page.locator("#password-new").fill(ssoSetPass);
     await fixedSmsFlow.page.locator("#password-confirm").fill(ssoSetPass);
@@ -1328,10 +1356,46 @@ async function verifyWave2AccountSecurityAndConsent() {
     ];
     assert.deepEqual(raceStatuses.map(s => s.status).sort(), ["COMPLETED", "FAILED"]);
     assert.equal(raceStatuses.find(s => s.status === "FAILED").reason, "reauth_required");
-    pass("subject-bound UPDATE_PASSWORD AIA verifies existing-password update, AIA cancellation, passwordless first-set (fresh, SSO fixed-phone SMS, and concurrent 2-ticket race), and cross-subject SSO hijack block");
+    pass("subject-bound UPDATE_PASSWORD AIA verifies existing-password update, AIA cancellation, passwordless first-set (fresh, SSO fixed-phone SMS, and concurrent 2-ticket race), durable cn_pwd_op receipt, and cross-subject SSO hijack block");
+
+    // 5g. Controlled session revocation endpoints: revoke-others (with keepIdpSessionId) and revoke-all
+    const revSess1 = await begin(browserClient);
+    await accountLogin(revSess1.page, "sec-member", secMemberNewPass);
+    const revTok1 = await exchange(revSess1);
+    const revSess2 = await begin(browserClient);
+    await accountLogin(revSess2.page, "sec-member", secMemberNewPass);
+    const revTok2 = await exchange(revSess2);
+    const revOthersRes = await sec("sessions/revoke-others", {
+      subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: "op_rev_e2e_1",
+      keepIdpSessionId: revTok1.session_state,
+    });
+    assert.equal(revOthersRes.status, "COMPLETED");
+    assert.equal(revOthersRes.keptIdpSessionId, revTok1.session_state);
+    assert.ok(revOthersRes.revokedOnlineSessions >= 1);
+    // Session 1 still refreshes; Session 2 is revoked
+    await token(oidc, { client_id: "jwxt-browser", client_secret: browserSecret, grant_type: "refresh_token", refresh_token: revTok1.refresh_token });
+    const rev2Check = await fetch(oidc + "/token", {
+      method: "POST",
+      body: new URLSearchParams({ client_id: "jwxt-browser", client_secret: browserSecret, grant_type: "refresh_token", refresh_token: revTok2.refresh_token }),
+    });
+    assert.equal((await (await status(rev2Check, 400, "revoked session 2")).json()).error, "invalid_grant");
+    // revoke-all revokes remaining session 1
+    const revAllRes = await sec("sessions/revoke-all", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: "op_rev_e2e_2",
+    });
+    assert.equal(revAllRes.status, "COMPLETED");
+    assert.ok(revAllRes.revokedOnlineSessions >= 1);
+    const rev1Check = await fetch(oidc + "/token", {
+      method: "POST",
+      body: new URLSearchParams({ client_id: "jwxt-browser", client_secret: browserSecret, grant_type: "refresh_token", refresh_token: revTok1.refresh_token }),
+    });
+    assert.equal((await (await status(rev1Check, 400, "revoked session 1")).json()).error, "invalid_grant");
+    await revSess1.context.close();
+    await revSess2.context.close();
+    pass("cn-account-security sessions/revoke-others and sessions/revoke-all verified live");
 
     // 6. 5A SMS quota delivery semantics: 400=NOT_SENT releases quota; 503/504=UNKNOWN retains quota
-    await realmSettings({ cn_sms_max_sends_per_ip: "1", cn_sms_send_cooldown_seconds: "60" });
+    await realmSettings({ cn_sms_max_sends_per_ip: "1", cn_sms_send_cooldown_seconds: "60", cn_app_auth_allow_registration: "true" });
     await json(origin + "/mock/webhook-mode", { method: "POST", headers: fixtureHeaders, body: JSON.stringify({ phone: "13900001870", status: 400 }) });
     const notSentRes = await fetch(appBase + "send", {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + bff },
@@ -1706,7 +1770,7 @@ async function verifySandbox() {
   const firstLogin = await begin();
   await accountLogin(firstLogin.page, "first-login");
   await visible(firstLogin.page, "#password-new");
-  assert.equal(await firstLogin.page.getByRole("checkbox").isChecked(), false);
+  assert.equal(await firstLogin.page.getByRole("checkbox").isChecked(), true);
   await visible(firstLogin.page, '[data-slot="alert"][role="status"].bg-card.text-card-foreground svg.lucide-triangle-alert');
   await capture(firstLogin.page, "04-forced-password-update", true);
   await firstLogin.page.emulateMedia({ colorScheme: "dark" });
@@ -1724,8 +1788,7 @@ async function verifySandbox() {
   const forceAgain = await begin();
   await accountLogin(forceAgain.page, "first-login", newPassword);
   const logout = forceAgain.page.getByRole("checkbox");
-  assert.equal(await logout.isChecked(), false);
-  await logout.check();
+  assert.equal(await logout.isChecked(), true);
   await forceAgain.page.locator("#password-new").fill(newPassword + "-2");
   await forceAgain.page.locator("#password-confirm").fill(newPassword + "-2");
   await forceAgain.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
@@ -1737,13 +1800,14 @@ async function verifySandbox() {
   assert.equal((await (await status(invalidated, 400, "other session refresh")).json()).error, "invalid_grant");
   await token(oidc, { client_id: "cn-e2e", grant_type: "refresh_token", refresh_token: retained.refresh_token });
   await forceAgain.context.close();
-  pass("forced password change revokes the other session's refresh token and preserves the current session");
+  pass("forced password change defaults to revoking other sessions and preserves the current session");
   pass("first-login required password update completes");
 
   const aia = await begin({ action: "UPDATE_PASSWORD" });
   await accountLogin(aia.page, "first-login", newPassword + "-2");
   await visible(aia.page, "#kc-passwd-update-form");
-  assert.equal(await aia.page.getByRole("checkbox").isChecked(), false);
+  assert.equal(await aia.page.getByRole("checkbox").isChecked(), true);
+  await aia.page.getByRole("checkbox").uncheck();
   await aia.page.locator("#password-new").fill(newPassword + "-3");
   await aia.page.locator("#password-confirm").fill(newPassword + "-3");
   await aia.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();

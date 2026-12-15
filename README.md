@@ -2,7 +2,7 @@
 
 面向中国大陆部署的 Keycloak 26.8.2 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
 
-Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainland China phone verification, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
+Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainland China phone verification, Tencent Cloud, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
 
 | 功能 | 默认行为 |
 | --- | --- |
@@ -10,7 +10,7 @@ Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainlan
 | 密码与短信登录 | 登录页内切换保留已填内容，无网络请求或页面刷新。短信网关需单独配置 |
 | 图形验证码 | 服务端生成 PNG，默认有效 180 秒，提交后单次消费 |
 | 短信验证码 | 默认有效 300 秒，最多试错 5 次，同一手机号每 60 秒可发一次 |
-| 发信网关 | 阿里云 `SendSms`、签名 Webhook、自定义 Java 发信器 |
+| 发信网关 | 腾讯云 SMS V3 `SendSms`、阿里云 `SendSms`、签名 Webhook、自定义 Java 发信器 |
 | 手机号与账号 | 手机号关联须唯一且已验证，自助注册默认关闭 |
 | 自助换绑 | Bearer 访问令牌受众和客户端白名单校验，验证绑定当前用户及目标号码 |
 | 第三方登录 | 微信、钉钉、企微 SPI；飞书使用 Keycloak 原生 OAuth v2 |
@@ -31,12 +31,12 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 **生产导入前务必移除 `realm-cn-example.json` 中的 `users` 示例测试账号段。** 该段会创建带有公开口令的启用账号。
 
 1. 从 [GitHub Releases](https://github.com/GengDaPeng/keycloak-cn/releases) 下载同一版本的 SPI、主题 JAR 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`。
-2. 将两个 JAR 放到 Keycloak **26.8.2** 的 `providers/`，执行 `bin/kc.sh build --db=postgres`，然后按部署参数运行 `bin/kc.sh start --optimized`。
+2. 将两个 JAR 放到 Keycloak **26.8.2** 的 `providers/`，执行 `bin/kc.sh build --db=postgres --health-enabled=true`，然后按部署参数运行 `bin/kc.sh start --optimized`（管理健康端口 `:9000/health/ready` 可直接探活）。
 3. 导入示例 Realm，或选择登录主题 `keycloak-cn`，启用国际化并设置默认语言 `zh-CN`。
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.5`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.6`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 
@@ -57,8 +57,8 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 
 | 认证器配置 | Realm 属性 | 默认值或用途 |
 | --- | --- | --- |
-| `provider` | `cn_sms_provider` | `disabled`，启用时填 `aliyun`、`webhook` 或自定义 ID |
-| `endpoint` | `cn_sms_endpoint` | 阿里云见下文；Webhook 必填完整 URL |
+| `provider` | `cn_sms_provider` | `disabled`，启用时填 `tencent`、`aliyun`、`webhook` 或自定义 ID |
+| `endpoint` | `cn_sms_endpoint` | 腾讯云/阿里云见下文；Webhook 必填完整 URL |
 | `captchaTtlSeconds` | `cn_sms_captcha_ttl_seconds` | 180 秒 |
 | `otpTtlSeconds` | `cn_sms_otp_ttl_seconds` | 300 秒 |
 | `maxAttempts` | `cn_sms_max_attempts` | 5 次 |
@@ -79,6 +79,21 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 已有账号必须启用且 `phone_number_verified=true`，发码与登录时分别检查。未验证号码需由本人换绑或可信管理员确认。匿名端对符合条件及被拒发的号码使用相同提示、冷却与错码反馈。后台确认网关接收后才放行有效验证码。来源 IP 使用 Keycloak 连接地址，反向代理部署应正确配置受信代理，否则多个访问者可能共用代理的配额。
 
 启用 `allowRegistration` 后，用户可以在密码登录页底部点击“使用短信验证码注册”，直接切到短信页签。未注册用户勾选建号确认并通过短信验证后，系统创建随机用户名并写入 `phone_number_verified=true`。如需引导新用户设置密码，在 Realm 的 **Authentication → Required actions** 中启用 **Update Password** 并设为默认动作；用户将在首次登录完成前设置密码。补充资料、服务条款等原生 Required Actions 同样适用。
+
+### 腾讯云短信（V3）
+
+将 `provider` 设为 `tencent`。使用最小权限 CAM 凭据授权 `sms:SendSms`，准备已审批的短信应用（`SmsSdkAppId`）、短信签名与单验证码参数模板。同步发信统一经并发闸门限流（默认 32，可通过 `KC_CN_SMS_SYNC_MAX_CONCURRENCY` 在 4–256 范围内调整）。
+
+| 认证器配置 | 配置来源 |
+| --- | --- |
+| `secretId` | `cn_sms_secret_id` / `KC_CN_SMS_SECRET_ID` |
+| `tencentSecretKey`（也接受执行字段 `secretKey`） | 仅支持受保护执行配置或环境变量 `KC_CN_SMS_TENCENT_SECRET_KEY` |
+| `sdkAppId` | `cn_sms_sdk_app_id` / `KC_CN_SMS_SDK_APP_ID` |
+| `signName` | `cn_sms_sign_name` / `KC_CN_SMS_SIGN_NAME` |
+| `templateId` | `cn_sms_template_id` / `KC_CN_SMS_TEMPLATE_ID` |
+| `region` | `cn_sms_region` / `KC_CN_SMS_REGION`（默认 `ap-guangzhou`） |
+
+默认端点为 `https://sms.tencentcloudapi.com/`。扩展使用纯 Java 21 `TC3-HMAC-SHA256` 签名 POST JSON 调用 `2021-01-11` `SendSms`（自动补齐 `+86` 号码前缀），在 HTTP 200 且 `Response.SendStatusSet[0].Code=Ok` 时确认发送成功，其余业务/传输错误精确区分为 `NOT_SENT`（自动退还配额）与 `UNKNOWN`（保留配额）。
 
 ### 阿里云短信
 
@@ -140,8 +155,9 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 
 - **两步短信换绑**：`POST /phone-change/old/send`（只读库内原号）→ `POST /phone-change/old/verify`（签发绑定 9 项上下文的单次 proof）→ `POST /phone-change/new/send`（发信前即锁定目标新号并校验唯一/频控）→ `POST /phone-change/new/confirm`（事务内锁行、核对 `cn_phone_rev` 与 `cn_phone_op` 去重、同事务持久写入号码、只读多值回执属性 `cn_phone_op`（保留 30 天）与单条 `UPDATE_PROFILE` 审计）→ `GET /phone-change/operations/{operationId}?subject=...` 直接读取数据库持久回执。
 - **旧号不可用强密码复核兜底**：`POST /phone-change/password-reauth/prepare` 签发 `cn-phone-change-reauth:<ticketId>`（无密码账号返回 `409 password_not_configured`，非授权机密浏览器客户端返回 `403 target_client_forbidden`）→ 浏览器强制新鲜密码复核（绝不接受 SSO/短信）→ `POST /phone-change/password-reauth/exchange` 单次换取 proof 后仍须完成新号短信核验。
-- **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示、写盘与 `initiatedActionCanceled` 全链路单胜者校验 `subject` 与新鲜认证，并发首设密按主体加库锁重查凭据防 TOCTOU，并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}` 查询权威状态。
-- **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`。
+- **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示、写盘与 `initiatedActionCanceled` 全链路单胜者校验 `subject` 与新鲜认证，并发首设密按主体加库锁重查凭据防 TOCTOU，同 PG 事务落库只读多值回执属性 `cn_pwd_op`（保留 30 天），并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}`（可选 `?subject=...`）优先读缓存并在缓存丢失时回查 PG `cn_pwd_op` 持久回执。
+- **受控会话吊销**：`POST /sessions/revoke-others`（可选 `keepIdpSessionId`，校验归属后仅保留该会话并清除其余在线与离线会话；省略则全清）与 `POST /sessions/revoke-all`（可选 `onlyIdpSessionId` 精确清理单会话；省略则全清在线与离线会话），均触发 OIDC Back-Channel Logout 并记 `LOGOUT` 审计事件。
+- **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`（拒绝服务账号）。
 
 发码网关明确未发（4xx 且非 408、501、建连前异常、阿里云明确非 `OK` 业务错误码）返回 `503 {"error":"sms_not_sent","deliveryStatus":"NOT_SENT"}` 并按归属安全释放本次预占配额；408、500/502/503/504、超时或缺失业务码返回 `503 {"error":"unavailable","deliveryStatus":"UNKNOWN"}` 并保留配额。`cn-own-phone` 同步接入同一套 5A 配额与投递语义。
 

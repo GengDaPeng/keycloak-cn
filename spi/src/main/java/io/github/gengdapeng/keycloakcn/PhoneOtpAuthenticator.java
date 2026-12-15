@@ -51,12 +51,18 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
                 property("ipWindowSeconds", "Source IP rolling window (seconds)", STRING),
                 property("maxSendsPerIpDay", "Maximum send requests per source IP per day", STRING),
                 property("maxAttempts", "Maximum verification attempts", STRING),
-                property("provider", "SMS provider (aliyun/webhook)", STRING),
+                property("provider", "SMS provider (aliyun/tencent/webhook)", STRING),
                 property("endpoint", "SMS provider endpoint", STRING),
+                property("region", "Tencent SMS region (default ap-guangzhou)", STRING),
+                property("secretId", "Tencent SecretId", SECRET),
+                property("tencentSecretKey", "Tencent SecretKey", SECRET),
+                property("secretKey", "Tencent SecretKey (alternate key)", SECRET),
+                property("sdkAppId", "Tencent SmsSdkAppId", STRING),
+                property("templateId", "Tencent template ID", STRING),
                 property("accessKeyId", "Aliyun AccessKey ID", SECRET),
                 property("aliyunAccessKeySecret", "Aliyun AccessKey secret", SECRET),
                 property("accessKeySecret", "Aliyun AccessKey secret (alternate key)", SECRET),
-                property("signName", "Aliyun signature name", STRING),
+                property("signName", "SMS signature name", STRING),
                 property("templateCode", "Aliyun template code", STRING),
                 property("webhookSecret", "Webhook HMAC secret", SECRET)));
         return List.copyOf(properties);
@@ -155,6 +161,9 @@ public final class PhoneOtpAuthenticator extends BrowserAuthenticator {
         var decision = otp.reserveQuota(realmId, phone, context.getConnection().getRemoteAddr(), quota);
         if (decision instanceof PhoneOtp.QuotaResult.Denied) {
             return "cnSendCooldown";
+        }
+        if (decision instanceof PhoneOtp.QuotaResult.Contended) {
+            return "cnSmsUnavailable";
         }
 
         var reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();

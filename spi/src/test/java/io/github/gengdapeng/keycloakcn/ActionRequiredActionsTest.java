@@ -157,9 +157,15 @@ class ActionRequiredActionsTest {
         // Valid confirm updates password and commits COMPLETED after tx commit
         formData.putSingle("password-confirm", "StrongPass!123");
         formData.putSingle("logout-sessions", "on");
-        action.processAction(context);
-        assertEquals(RequiredActionContext.Status.SUCCESS, status);
-        verify(userA.credentialManager()).updateCredential(any(CredentialInput.class));
+        try (var pns = mockStatic(PhoneNumberStore.class)) {
+            action.processAction(context);
+            assertEquals(RequiredActionContext.Status.SUCCESS, status);
+            verify(userA.credentialManager()).updateCredential(any(CredentialInput.class));
+            pns.verify(() -> PhoneNumberStore.recordPasswordOperation(
+                    eq(session), eq(realm), eq(userA), eq(SUBJECT_A), eq("bff"),
+                    eq(ticket.ticketId()), eq("op-pwd-01"), anyLong(), eq(true)));
+            pns.verify(() -> PhoneNumberStore.flushJpa(session));
+        }
         assertNull(store.loadActive(ticket.ticketId()));
         commitTransactions();
         var result = store.loadResult(ticket.ticketId());

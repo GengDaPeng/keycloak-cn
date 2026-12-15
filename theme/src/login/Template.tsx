@@ -80,7 +80,7 @@ export default function Template({
                     </div>
                 )}
                 <div className="flex flex-1 items-start justify-center pt-6 lg:pt-[clamp(3.5rem,14vh,9rem)]">
-                    <div className="panel flex w-full max-w-xs flex-col gap-6 wrap-anywhere">
+                    <div className="panel flex w-full max-w-sm flex-col gap-6 wrap-anywhere">
                         {headerNode && <FormHeading title={headerNode} />}
                         {displayRequiredFields && (
                             <span className="text-center text-xs text-muted-foreground">* {msg("requiredFields")}</span>

@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.function.Function;
 import org.hibernate.Session;
 import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
@@ -18,17 +19,21 @@ import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.models.jpa.entities.ClientEntity;
 import org.keycloak.models.jpa.entities.RealmEntity;
 import org.keycloak.models.jpa.entities.UserEntity;
+import org.keycloak.models.utils.KeycloakModelUtils;
 
 /** All queries and locks use the EntityManager enlisted in this request's transaction. */
 final class PhoneNumberStore {
     static final String REVISION = "cn_phone_rev";
     static final String OPERATION = "cn_phone_op";
+    static final String PASSWORD_OPERATION = "cn_pwd_op";
     private static final long RECEIPT_RETENTION_SECONDS = 30L * 86400L;
     private final EntityManager em;
     private final String realmId;
     private final String attribute;
 
     record OperationReceipt(String subject, String operationId, String phoneRev, long completedAt) {}
+    record PasswordOperationReceipt(String subject, String ticketId, String operationId,
+                                    long completedAt, boolean logoutOtherSessions) {}
 
     record Snapshot(String phone, String revision) {
         Snapshot {
@@ -76,6 +81,43 @@ final class PhoneNumberStore {
                 && values(user, PhoneAccounts.VERIFIED).equals(List.of("true"));
     }
 
+    boolean readVerifiedLoginOwner(String subject, String phone) {
+        var enabled = em.createQuery("""
+                select u.enabled from UserEntity u
+                where u.id = :subject and u.realmId = :realm and u.federationLink is null
+                """, Boolean.class)
+                .setParameter("subject", subject).setParameter("realm", realmId)
+                .setMaxResults(1).getResultList();
+        if (enabled.size() != 1 || !Boolean.TRUE.equals(enabled.getFirst())) return false;
+        var phones = em.createQuery("""
+                select a.value from UserAttributeEntity a
+                where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                """, String.class)
+                .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", attribute)
+                .setMaxResults(2).getResultList();
+        if (!phones.equals(List.of(phone))) return false;
+        var verified = em.createQuery("""
+                select a.value from UserAttributeEntity a
+                where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                """, String.class)
+                .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", PhoneAccounts.VERIFIED)
+                .setMaxResults(2).getResultList();
+        return verified.equals(List.of("true"));
+    }
+
+    @SuppressWarnings("unchecked")
+    static <T> T readShortTx(KeycloakSession session, String realmId, Function<KeycloakSession, T> action) {
+        var factory = session.getKeycloakSessionFactory();
+        if (factory == null) return action.apply(session);
+        Object[] box = new Object[1];
+        KeycloakModelUtils.runJobInTransaction(factory, worker -> {
+            var realm = worker.realms().getRealm(realmId);
+            worker.getContext().setRealm(realm);
+            box[0] = action.apply(worker);
+        });
+        return (T) box[0];
+    }
+
     private UserEntity lockedLocalUser(String subject) {
         var user = em.find(UserEntity.class, subject, LockModeType.PESSIMISTIC_WRITE);
         if (user == null) return null;
@@ -84,7 +126,8 @@ final class PhoneNumberStore {
         // UserEntity cascades REMOVE only. Refresh child entities already managed during bearer authentication.
         for (var item : user.getAttributes()) {
             if (attribute.equals(item.getName()) || REVISION.equals(item.getName())
-                    || OPERATION.equals(item.getName()) || PhoneAccounts.VERIFIED.equals(item.getName())) {
+                    || OPERATION.equals(item.getName()) || PASSWORD_OPERATION.equals(item.getName())
+                    || PhoneAccounts.VERIFIED.equals(item.getName())) {
                 em.refresh(item);
             }
         }
@@ -129,6 +172,89 @@ final class PhoneNumberStore {
         retained.add(prefix + phoneRev + ":" + completedAt);
         target.setAttribute(OPERATION, retained);
         return true;
+    }
+
+    static void recordPasswordOperation(KeycloakSession session, RealmModel realm, UserModel target, String subject,
+                                        String callerClientId, String ticketId, String operationId,
+                                        long completedAt, boolean logoutOtherSessions) {
+        var jpa = session.getProvider(JpaConnectionProvider.class);
+        if (jpa == null || jpa.getEntityManager() == null) return;
+        recordPasswordOperation(jpa.getEntityManager(), realm.getId(), target, subject,
+                callerClientId, ticketId, operationId, completedAt, logoutOtherSessions);
+    }
+
+    static void recordPasswordOperation(EntityManager em, String realmId, UserModel target, String subject,
+                                        String callerClientId, String ticketId, String operationId,
+                                        long completedAt, boolean logoutOtherSessions) {
+        String prefix = Crypto.sha256(callerClientId + "\n" + ticketId) + ":";
+        var existing = em.createQuery("""
+                select coalesce(a.value, a.longValue) from UserAttributeEntity a
+                where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                """, String.class)
+                .setParameter("subject", subject).setParameter("realm", realmId).setParameter("name", PASSWORD_OPERATION)
+                .getResultList();
+        long cutoff = completedAt - RECEIPT_RETENTION_SECONDS;
+        var retained = new ArrayList<String>(existing.size() + 1);
+        for (String raw : existing) {
+            var parsed = parsePasswordReceipt(raw);
+            if (parsed == null) continue;
+            if (parsed.raw().startsWith(prefix)) return;
+            if (parsed.completedAt() >= cutoff) retained.add(parsed.raw());
+        }
+        // Compact ASCII encoding (<255 bytes): sha256(callerClientId\nticketId):operationId:completedAt:(1|0).
+        retained.add(prefix + operationId + ":" + completedAt + ":" + (logoutOtherSessions ? "1" : "0"));
+        target.setAttribute(PASSWORD_OPERATION, retained);
+    }
+
+    PasswordOperationReceipt readPasswordOperation(String callerClientId, String ticketId, String optionalSubject) {
+        String prefix = Crypto.sha256(callerClientId + "\n" + ticketId) + ":";
+        if (optionalSubject != null && !optionalSubject.isBlank()) {
+            var values = em.createQuery("""
+                    select coalesce(a.value, a.longValue) from UserAttributeEntity a
+                    where a.user.id = :subject and a.user.realmId = :realm and a.name = :name
+                    """, String.class)
+                    .setParameter("subject", optionalSubject).setParameter("realm", realmId).setParameter("name", PASSWORD_OPERATION)
+                    .getResultList();
+            for (String raw : values) {
+                var parsed = parsePasswordReceipt(raw);
+                if (parsed != null && parsed.raw().startsWith(prefix)) {
+                    return new PasswordOperationReceipt(optionalSubject, ticketId, parsed.operationId(),
+                            parsed.completedAt(), parsed.logoutOtherSessions());
+                }
+            }
+            return null;
+        }
+        var rows = em.createQuery("""
+                select a.user.id, coalesce(a.value, a.longValue) from UserAttributeEntity a
+                where a.user.realmId = :realm and a.name = :name and a.value like :hashPrefix
+                """, Object[].class)
+                .setParameter("realm", realmId).setParameter("name", PASSWORD_OPERATION)
+                .setParameter("hashPrefix", prefix + "%")
+                .setMaxResults(2).getResultList();
+        for (Object[] row : rows) {
+            String userId = (String) row[0];
+            String raw = (String) row[1];
+            var parsed = parsePasswordReceipt(raw);
+            if (parsed != null && parsed.raw().startsWith(prefix)) {
+                return new PasswordOperationReceipt(userId, ticketId, parsed.operationId(),
+                        parsed.completedAt(), parsed.logoutOtherSessions());
+            }
+        }
+        return null;
+    }
+
+    private record ParsedPasswordReceipt(String raw, String operationId, long completedAt, boolean logoutOtherSessions) {}
+
+    private static ParsedPasswordReceipt parsePasswordReceipt(String raw) {
+        if (raw == null || raw.isBlank() || raw.indexOf(':') != 64) return null;
+        String[] parts = raw.split(":", 4);
+        if (parts.length != 4 || parts[1].isBlank()) return null;
+        if (!"0".equals(parts[3]) && !"1".equals(parts[3])) return null;
+        try {
+            return new ParsedPasswordReceipt(raw, parts[1], Long.parseLong(parts[2]), "1".equals(parts[3]));
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private record ParsedReceipt(String normalizedRow, String phoneRev, long completedAt) {}

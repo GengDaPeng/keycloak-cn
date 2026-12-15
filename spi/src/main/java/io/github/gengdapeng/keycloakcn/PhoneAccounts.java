@@ -19,7 +19,7 @@ final class PhoneAccounts {
 
     PhoneAccounts(KeycloakSession session, RealmModel realm, String attribute) {
         if (!attribute.matches("[a-zA-Z][a-zA-Z0-9_]{0,63}") || List.of(
-                VERIFIED, PhoneNumberStore.REVISION, PhoneNumberStore.OPERATION,
+                VERIFIED, PhoneNumberStore.REVISION, PhoneNumberStore.OPERATION, PhoneNumberStore.PASSWORD_OPERATION,
                 "username", "email", "firstName", "lastName", "emailVerified", "enabled").contains(attribute)) {
             throw new IllegalArgumentException("Invalid phone attribute");
         }
@@ -33,7 +33,9 @@ final class PhoneAccounts {
 
     static void requireProtected(UPConfig profile, String name) {
         var managed = profile.getAttributes() == null ? null : profile.getAttribute(name);
-        boolean internalReadOnly = PhoneNumberStore.REVISION.equals(name) || PhoneNumberStore.OPERATION.equals(name);
+        boolean internalReadOnly = PhoneNumberStore.REVISION.equals(name)
+                || PhoneNumberStore.OPERATION.equals(name)
+                || PhoneNumberStore.PASSWORD_OPERATION.equals(name);
         var policy = profile.getUnmanagedAttributePolicy();
         boolean writable = managed == null
                 ? policy == UPConfig.UnmanagedAttributePolicy.ENABLED || (internalReadOnly && policy == UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT)
@@ -96,6 +98,7 @@ final class PhoneAccounts {
         var profile = session.getProvider(UserProfileProvider.class).getConfiguration();
         requireProtected(profile, PhoneNumberStore.REVISION);
         requireProtected(profile, PhoneNumberStore.OPERATION);
+        requireProtected(profile, PhoneNumberStore.PASSWORD_OPERATION);
     }
 
     UserModel register(String phone) {

@@ -1,5 +1,6 @@
 package io.github.gengdapeng.keycloakcn;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import org.keycloak.authentication.RequiredActionContext;
@@ -9,6 +10,7 @@ import org.keycloak.models.Constants;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.cache.CachedUserModel;
 import org.keycloak.services.managers.AuthenticationManager;
 import org.keycloak.sessions.AuthenticationSessionModel;
 
@@ -62,6 +64,14 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
         super.processAction(context);
         if (context.getStatus() != RequiredActionContext.Status.SUCCESS) return;
 
+        var formData = context.getHttpRequest().getDecodedFormParameters();
+        boolean logoutOtherSessions = "on".equals(formData.getFirst("logout-sessions"));
+        long completedAt = Instant.now().getEpochSecond();
+        var user = context.getUser();
+        var target = user instanceof CachedUserModel cached ? cached.getDelegateForUpdate() : user;
+        PhoneNumberStore.recordPasswordOperation(context.getSession(), context.getRealm(), target,
+                verified.subject(), verified.callerClientId(), verified.ticketId(), verified.operationId(),
+                completedAt, logoutOtherSessions);
         PhoneNumberStore.flushJpa(context.getSession());
         var store = new ActionTicketStore(context.getSession().singleUseObjects());
         if (!store.consume(verified.ticketId())) {
@@ -69,10 +79,8 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
             context.failure("cnActionExpired");
             return;
         }
-        var formData = context.getHttpRequest().getDecodedFormParameters();
-        boolean logoutOtherSessions = "on".equals(formData.getFirst("logout-sessions"));
         ActionTicketStore.afterCommit(context.getSession(),
-                objects -> new ActionTicketStore(objects).saveResult(verified, "COMPLETED", logoutOtherSessions, ""));
+                objects -> new ActionTicketStore(objects).saveResult(verified, "COMPLETED", logoutOtherSessions, "", completedAt));
     }
 
     @Override

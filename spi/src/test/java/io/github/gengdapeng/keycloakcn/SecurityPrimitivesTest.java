@@ -628,22 +628,23 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    void bindingRevisionMustBeReadOnlyForBothAdminAndUser() {
-        var profile = new UPConfig();
-        var name = PhoneNumberStore.REVISION;
-        profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_VIEW);
-        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
-        profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT);
-        assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, name));
-        var revision = new UPAttribute();
-        revision.setName(name);
-        profile.setAttributes(List.of(revision));
-        for (String role : List.of("admin", "user")) {
-            revision.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of(role)));
+    void bindingRevisionAndReceiptAttributesMustBeReadOnlyForBothAdminAndUser() {
+        for (String name : List.of(PhoneNumberStore.REVISION, PhoneNumberStore.OPERATION, PhoneNumberStore.PASSWORD_OPERATION)) {
+            var profile = new UPConfig();
+            profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_VIEW);
+            assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
+            profile.setUnmanagedAttributePolicy(UPConfig.UnmanagedAttributePolicy.ADMIN_EDIT);
             assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, name));
+            var attr = new UPAttribute();
+            attr.setName(name);
+            profile.setAttributes(List.of(attr));
+            for (String role : List.of("admin", "user")) {
+                attr.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of(role)));
+                assertThrows(IllegalArgumentException.class, () -> PhoneAccounts.requireProtected(profile, name));
+            }
+            attr.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of()));
+            assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
         }
-        revision.setPermissions(new UPAttributePermissions(Set.of("admin"), Set.of()));
-        assertDoesNotThrow(() -> PhoneAccounts.requireProtected(profile, name));
     }
 
     @Test
@@ -659,14 +660,87 @@ class SecurityPrimitivesTest {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = {"", "javascript:alert(1)", "data:image/svg+xml,hello", "//evil.test/a", "/\\evil.test", "/%2Fexternal", "/%5ca", " http://x.test", "https://user@x.test", "https:example.test", "ftp://x.test", "/a b", "\n/a"})
+    @ValueSource(strings = {"", "javascript:alert(1)", "data:image/svg+xml,hello", "//evil.test/a", "/\\evil.test",
+            "/%2Fexternal", "/%5ca", " http://x.test", "https://user@x.test", "https:example.test", "ftp://x.test",
+            "/a b", "\n/a", "http://evil.test/a.png", "http://localhost:8111/a"})
     void rejectsUnsafeBrandUrls(String value) {
         assertEquals("", BrandingResource.sanitizeUrl(value));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/assets/brand.svg", "/assets/bg.svg?v=2", "https://brand.test/logo.svg", "http://localhost:8111/a"})
+    @ValueSource(strings = {"/assets/brand.svg", "/assets/bg.svg?v=2", "https://brand.test/logo.svg"})
     void acceptsSafeBrandUrls(String value) {
         assertEquals(value, BrandingResource.sanitizeUrl(value));
+    }
+
+    @Test
+    void allowInsecureHttpOnlyPermitsLoopbackHosts() {
+        assertEquals("http://localhost:8111/a", BrandingResource.sanitizeUrl("http://localhost:8111/a", true));
+        assertEquals("http://127.0.0.1:8080/logo.png", BrandingResource.sanitizeUrl("http://127.0.0.1:8080/logo.png", true));
+        assertEquals("http://[::1]:8080/logo.png", BrandingResource.sanitizeUrl("http://[::1]:8080/logo.png", true));
+        assertEquals("", BrandingResource.sanitizeUrl("http://evil.test/a.png", true));
+        assertEquals("", BrandingResource.sanitizeUrl("http://10.0.0.1/a.png", true));
+    }
+
+    @Test
+    void phoneOtpCooldownReleaseMatchesUntilAndComputesExactRetryAfterAndContended() {
+        var clock = new TestState.Time();
+        var store = new TestState(clock);
+        var otp = new PhoneOtp(store, store, clock);
+        var policy = new PhoneOtp.QuotaPolicy(60, 2, 5, 2, 300, 10);
+
+        // 1. Cooldown release must match exact Map{owner, until} so refund actually unlocks immediate retry
+        var first = otp.reserveQuota("realm", "13900009991", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, first);
+        assertTrue(((PhoneOtp.QuotaResult.Admitted) first).reservation().release());
+        var immediate = otp.reserveQuota("realm", "13900009991", "10.0.0.1", policy);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, immediate);
+
+        // 2. Exact retryAfterSeconds for cooldown (60s -> advance 40s -> 20s remaining)
+        clock.advance(40);
+        var cooldownDenied = otp.reserveQuota("realm", "13900009991", "10.0.0.1", policy);
+        var cd = assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, cooldownDenied);
+        assertEquals("phone_cooldown", cd.limitScope());
+        assertEquals(20, cd.retryAfterSeconds());
+
+        // 3. Exact retryAfterSeconds for phone_hour (first send at t=0, second at t=61, third at t=122 -> 3600-122=3478)
+        clock.advance(21); // t=61
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, otp.reserveQuota("realm", "13900009991", "10.0.0.2", policy));
+        clock.advance(61); // t=122
+        var hourDenied = otp.reserveQuota("realm", "13900009991", "10.0.0.3", policy);
+        var hd = assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, hourDenied);
+        assertEquals("phone_hour", hd.limitScope());
+        assertEquals(3478, hd.retryAfterSeconds());
+
+        // 4. Exact retryAfterSeconds for source_window (first send on 10.0.0.1 at t=0, second at t=150, third at t=200 -> 300-200=100)
+        clock.advance(28); // t=150
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class, otp.reserveQuota("realm", "13900009992", "10.0.0.1", policy));
+        clock.advance(50); // t=200
+        var srcDenied = otp.reserveQuota("realm", "13900009993", "10.0.0.1", policy);
+        var sd = assertInstanceOf(PhoneOtp.QuotaResult.Denied.class, srcDenied);
+        assertEquals("source_window", sd.limitScope());
+        assertEquals(100, sd.retryAfterSeconds());
+
+        // 5. Persistent CAS failure returns Contended (NOT Denied with 3600s) and releases prior cooldown slot
+        PhoneOtp.QuotaStore alwaysFailReplace = new PhoneOtp.QuotaStore() {
+            @Override public Map<String, String> get(String key) { return store.get(key); }
+            @Override public boolean putIfAbsent(String key, Map<String, String> value, long ttlSeconds) {
+                if (key.startsWith("cn:otp:ph:")) return false;
+                return store.putIfAbsent(key, value, ttlSeconds);
+            }
+            @Override public boolean replace(String key, Map<String, String> expected, Map<String, String> next, long ttlSeconds) {
+                return false;
+            }
+            @Override public boolean remove(String key, Map<String, String> expected) {
+                return store.remove(key, expected);
+            }
+            @Override public java.time.Clock clock() { return clock; }
+        };
+        var contendedOtp = new PhoneOtp(store, alwaysFailReplace, clock);
+        assertInstanceOf(PhoneOtp.QuotaResult.Contended.class,
+                contendedOtp.reserveQuota("realm", "13900009994", "10.0.0.9", policy));
+        // Cooldown slot for 13900009994 must have been refunded on Contended!
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm", "13900009994", "10.0.0.9", policy));
     }
 }

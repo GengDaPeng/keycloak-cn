@@ -74,7 +74,10 @@ final class ActionTicketStore {
     }
 
     void saveResult(Ticket ticket, String status, boolean logoutOtherSessions, String reason) {
-        long now = Instant.now().getEpochSecond();
+        saveResult(ticket, status, logoutOtherSessions, reason, Instant.now().getEpochSecond());
+    }
+
+    void saveResult(Ticket ticket, String status, boolean logoutOtherSessions, String reason, long completedAt) {
         var data = new HashMap<String, String>();
         data.put("status", status);
         data.put("kind", ticket.kind().name());
@@ -87,7 +90,7 @@ final class ActionTicketStore {
         data.put("operationId", ticket.operationId());
         data.put("oldPhone", ticket.oldPhone());
         data.put("oldRev", ticket.oldRev());
-        data.put("completedAt", Long.toString(now));
+        data.put("completedAt", Long.toString(completedAt));
         data.put("logoutOtherSessions", Boolean.toString(logoutOtherSessions));
         data.put("reason", nonNull(reason));
         cache.put(resultKey(ticket.ticketId()), RESULT_TTL, data);
