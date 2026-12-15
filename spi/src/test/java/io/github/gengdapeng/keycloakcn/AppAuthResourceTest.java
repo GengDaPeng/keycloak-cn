@@ -656,4 +656,59 @@ class AppAuthResourceTest {
         assertEquals(Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"),
                 call(() -> send(PHONE, "contend-src", null, null), 503).getEntity());
     }
+
+    @Test void concurrentResendDuringAuthenticatePreservesNewOtpAndRejectsSupersededCode() throws Exception {
+        matches(user);
+        config.put("cn_app_auth_captcha_policy", "never");
+        var sentCodes = new java.util.ArrayList<String>();
+        doAnswer(inv -> {
+            sentCodes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+
+        class ResendHookStore implements SingleUseObjectProvider, PhoneOtp.QuotaStore {
+            Runnable beforeRemoveKey;
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public void put(String k, long s, Map<String, String> v) { cache.put(k, s, v); }
+            @Override public Map<String, String> get(String k) { return cache.get(k); }
+            @Override public Map<String, String> remove(String k) { return cache.remove(k); }
+            @Override public boolean replace(String k, Map<String, String> v) { return cache.replace(k, v); }
+            @Override public boolean putIfAbsent(String k, long s) { return cache.putIfAbsent(k, s); }
+            @Override public boolean contains(String k) { return cache.contains(k); }
+            @Override public void close() {}
+            @Override public boolean putIfAbsent(String k, Map<String, String> v, long ttl) { return cache.putIfAbsent(k, v, ttl); }
+            @Override public boolean replace(String k, Map<String, String> e, Map<String, String> n, long ttl) { return cache.replace(k, e, n, ttl); }
+            @Override public boolean remove(String k, Map<String, String> e) {
+                if (KEY.equals(k) && beforeRemoveKey != null) {
+                    var hook = beforeRemoveKey;
+                    beforeRemoveKey = null;
+                    hook.run();
+                }
+                return cache.remove(k, e);
+            }
+        }
+        var hookStore = new ResendHookStore();
+        when(session.singleUseObjects()).thenReturn(hookStore);
+
+        call(() -> send(PHONE, "race-src", null, null), 200);
+        String code1 = sentCodes.getLast();
+
+        // Simulate a concurrent resend publishing code2 right after authenticate(code1) passes verify() and before cleanup
+        hookStore.beforeRemoveKey = () -> {
+            clock.advance(61);
+            call(() -> send(PHONE, "race-src", null, null), 200);
+        };
+        error(() -> authenticate(code1, "race-src", null), 401, "code_expired");
+        assertTrue(events.constructed().isEmpty());
+
+        // The newly sent code2 MUST still exist in cache and authenticate cleanly!
+        String code2 = sentCodes.getLast();
+        assertNotEquals(code1, code2);
+        assertNotNull(cache.get(KEY));
+        @SuppressWarnings("unchecked")
+        var authed = (Map<String, Object>) call(() -> authenticate(code2, "race-src", null), 200).getEntity();
+        assertEquals("AUTHENTICATED", authed.get("status"));
+        assertEquals(user.getId(), authed.get("subject"));
+        assertNull(cache.get(KEY));
+    }
 }

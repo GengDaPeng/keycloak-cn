@@ -24,6 +24,7 @@ import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakTransaction;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserProvider;
 import org.keycloak.models.UserSessionModel;
@@ -652,7 +653,6 @@ class AccountSecurityResourceTest {
                 new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", sent.getValue().code())), 200).get("proofToken");
         String proofKey = "cn:phone-change:proof:" + Crypto.sha256(proofToken);
         String inflightKey = proofKey + ":inflight";
-        String newOtpKey = "cn:phone-change:new-otp:" + Crypto.sha256(proofToken + "\n" + NEW_PHONE);
 
         // Case A: Lease expires during slow SMS and another holder takes over -> stale caller must NOT publish OTP or return 200
         doAnswer(inv -> {
@@ -661,7 +661,7 @@ class AccountSecurityResourceTest {
         }).when(sender).send(any());
         assertEquals(Map.of("error", "proof_busy"),
                 body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", proofToken, NEW_PHONE, "10.0.0.21")), 409));
-        assertFalse(cache.contains(newOtpKey));
+        assertEquals("", cache.get(proofKey).get("activeOtpId"));
         // Newer holder's lease must NOT have been deleted by stale caller's finally block!
         assertEquals(Map.of("owner", "newer-holder"), cache.get(inflightKey));
         cache.remove(inflightKey);
@@ -675,7 +675,133 @@ class AccountSecurityResourceTest {
         clock.advance(61);
         assertEquals(Map.of("error", "proof_invalid"),
                 body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", proofToken, NEW_PHONE, "10.0.0.21")), 403));
-        assertFalse(cache.contains(newOtpKey));
+        assertNull(cache.get(proofKey));
+    }
+
+    @Test void sendNewConfirmNewAndSendOldVerifyOldPreventInterleavingRaces() throws Exception {
+        class InterceptingStore implements SingleUseObjectProvider, PhoneOtp.QuotaStore {
+            Runnable beforeProofConsume;
+            Runnable beforeRemove;
+            @Override public java.time.Clock clock() { return clock; }
+            @Override public void put(String k, long s, Map<String, String> v) { cache.put(k, s, v); }
+            @Override public Map<String, String> get(String k) { return cache.get(k); }
+            @Override public Map<String, String> remove(String k) { return cache.remove(k); }
+            @Override public boolean replace(String k, Map<String, String> v) { return cache.replace(k, v); }
+            @Override public boolean putIfAbsent(String k, long s) { return cache.putIfAbsent(k, s); }
+            @Override public boolean contains(String k) { return cache.contains(k); }
+            @Override public void close() {}
+            @Override public boolean putIfAbsent(String k, Map<String, String> v, long ttl) { return cache.putIfAbsent(k, v, ttl); }
+            @Override public boolean replace(String k, Map<String, String> e, Map<String, String> n, long ttl) {
+                if ("USED".equals(n.get("status")) && beforeProofConsume != null) {
+                    var hook = beforeProofConsume;
+                    beforeProofConsume = null;
+                    hook.run();
+                }
+                return cache.replace(k, e, n, ttl);
+            }
+            @Override public boolean remove(String k, Map<String, String> e) {
+                if (beforeRemove != null) {
+                    var hook = beforeRemove;
+                    beforeRemove = null;
+                    hook.run();
+                }
+                return cache.remove(k, e);
+            }
+        }
+        var hookStore = new InterceptingStore();
+        when(session.singleUseObjects()).thenReturn(hookStore);
+
+        // Case 1: Resend publishes code2 right before confirmNew(code1) commits proof CAS -> confirmNew(code1) fails 401, code2 succeeds!
+        var codes = new ArrayList<String>();
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", "10.0.0.31")), 200);
+        String proof1 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", codes.getLast())), 200).get("proofToken");
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", proof1, NEW_PHONE, "10.0.0.31")), 200);
+        String code1 = codes.getLast();
+
+        hookStore.beforeProofConsume = () -> {
+            clock.advance(61);
+            body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", proof1, NEW_PHONE, "10.0.0.31")), 200);
+        };
+        assertEquals(Map.of("error", "code_expired"),
+                body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", proof1, NEW_PHONE, code1)), 401));
+        assertNull(committedOps.get(SUBJECT + "|bff|op_race_01"));
+        String code2 = codes.getLast();
+        assertNotEquals(code1, code2);
+        body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, "op_race_01", proof1, NEW_PHONE, code2)), 200);
+        assertNotNull(committedOps.get(SUBJECT + "|bff|op_race_01"));
+
+        // Case 2: confirmNew(code1) wins while a resend is in-flight over HTTP -> resend fails 403 proof_invalid, NOT 200 SENT
+        clock.advance(61);
+        dbPhone = OLD_PHONE;
+        dbRev = "rev-race-02";
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_02", "10.0.0.32")), 200);
+        String proof2 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_02", codes.getLast())), 200).get("proofToken");
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_02", proof2, NEW_PHONE, "10.0.0.32")), 200);
+        String race2Code1 = codes.getLast();
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, "op_race_02", proof2, NEW_PHONE, race2Code1)), 200);
+            return null;
+        }).when(sender).send(any());
+        clock.advance(61);
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_02", proof2, NEW_PHONE, "10.0.0.32")), 403));
+        assertEquals("USED", cache.get("cn:phone-change:proof:" + Crypto.sha256(proof2)).get("status"));
+
+        // Case 3: Stalled sendNew #1 whose inflight lease expired cannot overwrite sendNew #2's active OTP
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+        clock.advance(3601);
+        dbPhone = OLD_PHONE;
+        dbRev = "rev-race-03";
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_03", "10.0.0.33")), 200);
+        String proof3 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_03", codes.getLast())), 200).get("proofToken");
+        String inflightKey3 = "cn:phone-change:proof:" + Crypto.sha256(proof3) + ":inflight";
+        boolean[] triggeredSecond = { false };
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            if (!triggeredSecond[0]) {
+                triggeredSecond[0] = true;
+                cache.remove(inflightKey3);
+                clock.advance(61);
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_03", proof3, NEW_PHONE, "10.0.0.33")), 200);
+            }
+            return null;
+        }).when(sender).send(any());
+        assertEquals(Map.of("error", "proof_busy"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_03", proof3, NEW_PHONE, "10.0.0.33")), 409));
+        String newestCode = codes.getLast();
+        body(() -> api.confirmNew(new AccountSecurityResource.NewConfirmInput(SUBJECT, "WEB", LOGIN_REF, "op_race_03", proof3, NEW_PHONE, newestCode)), 200);
+
+        // Case 4: sendOld resend during verifyOld(old1) does not allow verifyOld(old1) to delete old2
+        doAnswer(inv -> {
+            codes.add(inv.getArgument(0, SmsSender.Message.class).code());
+            return null;
+        }).when(sender).send(any());
+        clock.advance(61);
+        dbPhone = OLD_PHONE;
+        dbRev = "rev-race-04";
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_04", "10.0.0.34")), 200);
+        String oldCode1 = codes.getLast();
+        hookStore.beforeRemove = () -> {
+            clock.advance(61);
+            body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_race_04", "10.0.0.34")), 200);
+        };
+        assertEquals(Map.of("error", "code_expired"),
+                body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_04", oldCode1)), 401));
+        String oldCode2 = codes.getLast();
+        assertNotEquals(oldCode1, oldCode2);
+        assertNotNull(body(() -> api.verifyOld(new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_race_04", oldCode2)), 200).get("proofToken"));
     }
 
     @Test void sendNewUsesInfinispanInflightMutexWithoutPgLock() throws Exception {

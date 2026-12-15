@@ -829,6 +829,32 @@ final class PhoneOtp {
         if (remaining > 0) cache.putIfAbsent("cn:otp:" + state.id() + ":used", remaining + 1);
     }
 
+    void invalidateImmediate(QuotaStore store, State state) {
+        long remaining = state.expiresAt() - clock.instant().getEpochSecond();
+        if (remaining <= 0) return;
+        if (store != null) {
+            store.putIfAbsent("cn:otp:" + state.id() + ":used", Map.of(), remaining + 1);
+        } else {
+            cache.putIfAbsent("cn:otp:" + state.id() + ":used", remaining + 1);
+        }
+    }
+
+    /** Atomically publishes the latest OTP for a shared key via CAS and invalidates any replaced OTP. */
+    boolean publishLatest(QuotaStore store, String key, Map<String, String> encoded, long ttlSeconds) {
+        var next = Map.copyOf(encoded);
+        for (int attempt = 0; attempt < ACQUIRE_CAS_RETRIES; attempt++) {
+            var previous = store.get(key);
+            if (previous == null) {
+                if (store.putIfAbsent(key, next, ttlSeconds)) return true;
+            } else if (store.replace(key, previous, next, ttlSeconds)) {
+                invalidateImmediate(store, decode(previous));
+                return true;
+            }
+            pauseBackoff(attempt);
+        }
+        return false;
+    }
+
     static Map<String, String> encode(State state) {
         return Map.of("id", state.id(), "phone", state.phone(), "salt", state.salt(),
                 "hash", state.hash(), "expiresAt", Long.toString(state.expiresAt()),

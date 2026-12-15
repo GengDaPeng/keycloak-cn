@@ -240,11 +240,9 @@ public final class AppAuthResource implements RealmResourceProvider {
         if (denialReason != null) {
             encoded.put("suppressed", "true");
         }
-        ActionTicketStore.writeImmediate(session, objects -> {
-            var previous = objects.get(key);
-            if (previous != null) new PhoneOtp(objects).invalidate(PhoneOtp.decode(previous));
-            objects.put(key, ttl, encoded);
-        });
+        if (!otp.publishLatest(quotaStore, key, encoded, ttl)) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "UNKNOWN"));
+        }
         return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", cooldownSeconds));
     }
 
@@ -275,12 +273,12 @@ public final class AppAuthResource implements RealmResourceProvider {
         boolean hasRef = present(ref);
         if (hasRef && !REF.matcher(ref).matches()) return failure(400, "registration_ref_invalid");
         String key = caller.otpKey(phone);
-        var cache = session.singleUseObjects();
-        if (cache.get(key) == null) return failure(401, "code_expired");
+        var quotaStore = PhoneOtp.quotaStore(session);
+        if (quotaStore.get(key) == null) return failure(401, "code_expired");
         var accounts = accounts(caller);
         var store = accounts.store();
         store.lockAppOtp(key, caller.client().getId());
-        var data = cache.get(key);
+        var data = quotaStore.get(key);
         if (data == null) return failure(401, "code_expired");
         boolean suppressed = "true".equals(data.get("suppressed"));
         var matches = suppressed ? List.<UserModel>of() : accounts.lookup(phone);
@@ -293,23 +291,25 @@ public final class AppAuthResource implements RealmResourceProvider {
             case SUCCESS -> {}
         }
         if (suppressed) {
-            cache.remove(key);
+            quotaStore.remove(key, data);
             return failure(401, "code_invalid");
         }
         if (matches.size() > 1) {
-            cache.remove(key);
+            quotaStore.remove(key, data);
             return failure(403, "account_unavailable");
         }
         if (precheck) return response(200, Map.of("status", "SIGNUP_REQUIRED"));
         if (!matches.isEmpty()) {
-            cache.remove(key);
+            if (!quotaStore.remove(key, data)) {
+                return failure(401, "code_expired");
+            }
             if (hasRef) return failure(409, "phone_unavailable");
             var user = matches.getFirst();
             if (!eligible(caller.realm(), store, user, phone)) return failure(403, "account_unavailable");
             return authenticated(caller, user, EventType.LOGIN);
         }
         if (!caller.registration()) {
-            cache.remove(key);
+            quotaStore.remove(key, data);
             return failure(403, "registration_disabled");
         }
         try {
@@ -322,7 +322,10 @@ public final class AppAuthResource implements RealmResourceProvider {
             if (session.users().getUserByUsername(caller.realm(), ref) != null) return failure(409, "registration_ref_in_use");
             var user = accounts.register(phone, ref);
             store.flush();
-            cache.remove(key);
+            if (!quotaStore.remove(key, data)) {
+                session.getTransactionManager().setRollbackOnly();
+                return failure(401, "code_expired");
+            }
             return authenticated(caller, user, EventType.REGISTER);
         } catch (RuntimeException e) {
             session.getTransactionManager().setRollbackOnly();

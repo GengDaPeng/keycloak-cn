@@ -203,6 +203,10 @@ class SmsContractTest {
                         "{\"Response\":{\"Error\":{\"Code\":\"AuthFailure.SignatureFailure\",\"Message\":\"bad sig\"}}}");
                 case "/top-sig-internal" -> TestHttpServer.json(exchange, 200,
                         "{\"Response\":{\"Error\":{\"Code\":\"InternalError.SigVerificationFail\",\"Message\":\"bad sig\"}}}");
+                case "/top-sig-missing" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"InternalError.SigFieldMissing\",\"Message\":\"missing sig\"}}}");
+                case "/top-rest-api-missing" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"InternalError.RestApiInterfaceNotExist\",\"Message\":\"bad api\"}}}");
                 case "/top-unknown-code" -> TestHttpServer.json(exchange, 200,
                         "{\"Response\":{\"Error\":{\"Code\":\"FailedOperation.OtherError\",\"Message\":\"ambiguous\"}}}");
                 case "/top-internal" -> TestHttpServer.json(exchange, 200,
@@ -227,6 +231,10 @@ class SmsContractTest {
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-error")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-sig-internal")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-sig-missing")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-rest-api-missing")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-unknown-code")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN,

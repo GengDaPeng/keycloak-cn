@@ -85,6 +85,8 @@ public final class TencentSmsSender implements SmsSender {
             "InternalError.JsonParseFail",
             "InternalError.MissingParameters",
             "InternalError.RequestTimeException",
+            "InternalError.RestApiInterfaceNotExist",
+            "InternalError.SigFieldMissing",
             "InternalError.SigVerificationFail");
 
     private final URI endpoint;
