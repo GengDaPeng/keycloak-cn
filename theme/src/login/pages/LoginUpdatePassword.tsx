@@ -8,9 +8,10 @@ import Template, { FormHeading } from "../Template";
 import type { Page } from "../KcContext";
 
 export default function LoginUpdatePassword({ kcContext, i18n }: Page<"login-update-password.ftl">) {
-    const { url, messagesPerField, isAppInitiatedAction, cnPasswordMode } = kcContext;
+    const { url, messagesPerField, isAppInitiatedAction, cnPasswordMode, cnLogoutOtherSessions } = kcContext;
     const { msg } = i18n;
     const isSetMode = cnPasswordMode === "set";
+    const defaultLogoutOtherSessions = cnLogoutOtherSessions ?? !isSetMode;
     const [pendingAction, setPendingAction] = useState<"submit" | "cancel" | null>(null);
     const submittingRef = useRef(false);
     const clickedActionRef = useRef<"submit" | "cancel">("submit");
@@ -92,7 +93,7 @@ export default function LoginUpdatePassword({ kcContext, i18n }: Page<"login-upd
                             </FieldError>
                         )}
                     </Field>
-                    <CheckField name="logout-sessions" value="on" defaultChecked={!isSetMode}>
+                    <CheckField name="logout-sessions" value="on" defaultChecked={defaultLogoutOtherSessions}>
                         {msg("logoutOtherSessions")}
                     </CheckField>
                     <Field className="flex flex-col gap-2">

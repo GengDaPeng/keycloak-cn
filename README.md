@@ -67,7 +67,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 | `maxSendsPerPhoneDay` | `cn_sms_max_sends_per_phone_day` | 同一手机号滚动 24 小时最多 10 次（1–200） |
 | `maxSendsPerIp` | `cn_sms_max_sends_per_ip` | 同一来源 IP 窗口内统一上限（默认 60 次，上限 10000），全发送入口共享 |
 | `ipWindowSeconds` | `cn_sms_ip_window_seconds` | 3600 秒，全发送入口统一默认窗口 |
-| `maxSendsPerIpDay` | `cn_sms_max_sends_per_ip_day` | 同一来源 IP 滚动/分桶 24 小时上限，默认不低于 200 次（上限 50000，超过 64 时为 O(1) 原子分桶滑动窗口），适配校园 NAT 出口 |
+| `maxSendsPerIpDay` | `cn_sms_max_sends_per_ip_day` | 同一来源 IP 滚动/分桶 24 小时上限，默认不低于 200 次（上限 50000，超过 64 时为 O(1) 原子分桶滑动窗口；合并后的来源分桶 `retryAfterSeconds` 为按桶上限时间戳计算的估算值），适配校园 NAT 出口 |
 | `phoneAttribute` | `cn_sms_phone_attribute` | `phone_number` |
 | `allowRegistration` | `cn_sms_allow_registration` | `false` |
 | `requireConsent` | `cn_sms_require_consent` | `false`；平台部署设为 `true` 后强制要求外部留证，缺少 `consentEndpoint` 或 `consentSecret` 时严格 fail-closed 拒建号 |
@@ -147,7 +147,7 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 
 图形码绑定 Realm、客户端和来源，短信码绑定 Realm、客户端和规范化手机号。同一客户端重新发码成功后，前一码失效。已有账号通过验证后直接登录。允许注册时，BFF 先提交手机号、短信码和来源。收到 `SIGNUP_REQUIRED` 后，App 展示协议，BFF 记录同意并用同一短信码和 `registrationRef` 再次提交。预校验保留验证码至原到期时间，正式提交只可成功一次。`registrationRef` 由 BFF 分配，用作 Realm 用户名，须匹配 `^[a-zA-Z][a-zA-Z0-9._-]{7,63}$`。BFF 应保存与注册请求的关联。查询按 Keycloak 用户名查找，范围包含已有用户；处理超时重试时须核对 BFF 自己的请求记录。登录及注册成功分别生成 `LOGIN`、`REGISTER` 事件，带有 `cn_channel=app-auth`。
 
-错误响应均为 `{"error":"…"}`。400 表示 `phone_invalid`、`source_invalid` 或 `registration_ref_invalid`。401 的 `token_required` 要求有效服务令牌，`code_invalid` 和 `code_expired` 分别表示短信码不符或已过期。403 区分 `realm_unavailable`、`client_forbidden`、`captcha_required`、`account_unavailable` 和 `registration_disabled`。409 的 `phone_unavailable` 或 `registration_ref_in_use` 表示号码或用户名冲突。429 的 `rate_limited` 表示发码超限，`code_limited` 表示验证码已锁定。配置或短信网关不可用时返回 503 `unavailable`。接口响应带 `Cache-Control: no-store`。
+错误响应均为 `{"error":"…"}`。400 表示 `phone_invalid`、`source_invalid` 或 `registration_ref_invalid`。401 的 `token_required` 要求有效服务令牌，`code_invalid` 和 `code_expired` 分别表示短信码不符或已过期。403 区分 `realm_unavailable`、`client_forbidden`、`captcha_required`、`account_unavailable` 和 `registration_disabled`。409 的 `phone_unavailable` 或 `registration_ref_in_use` 表示号码或用户名冲突。429 的 `rate_limited` 表示发码超限，`code_limited` 表示验证码已锁定。配置或短信网关不可用时返回 503 `unavailable`（或明确未发返回 503 `sms_not_sent` + `deliveryStatus=NOT_SENT`）。`cn-app-auth` 为私网机密 BFF 同步发信接口：静默抑发隐藏常规账号状态，同时向受信任 BFF 返回同步网关投递状态（由 BFF 决定向终端呈现的中性提示）。接口响应带 `Cache-Control: no-store`。
 
 ### 平台受控账号安全接口（`cn-account-security`）与主体绑定 AIA
 

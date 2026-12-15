@@ -43,29 +43,39 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
     @Override
     public void requiredActionChallenge(RequiredActionContext context) {
         if (!requiresTicket(context.getRealm(), context.getAuthenticationSession())) {
+            boolean hasPassword = PhoneAccounts.hasPassword(context.getUser());
+            context.form().setAttribute("cnPasswordMode", hasPassword ? "update" : "set");
             super.requiredActionChallenge(context);
             return;
         }
         var verified = verifyContext(context, false);
         if (verified == null) return;
-        context.form().setAttribute("cnPasswordMode", verified.hasPassword() ? "update" : "set");
+        boolean hasPassword = verified.hasPassword() || PhoneAccounts.hasPassword(context.getUser());
+        context.form().setAttribute("cnPasswordMode", hasPassword ? "update" : "set");
         super.requiredActionChallenge(context);
     }
 
     @Override
     public void processAction(RequiredActionContext context) {
+        var formData = context.getHttpRequest().getDecodedFormParameters();
+        boolean logoutOtherSessions = "on".equals(formData.getFirst("logout-sessions"));
         if (!requiresTicket(context.getRealm(), context.getAuthenticationSession())) {
+            boolean hasPassword = PhoneAccounts.hasPassword(context.getUser());
+            context.form().setAttribute("cnPasswordMode", hasPassword ? "update" : "set");
+            context.form().setAttribute("cnLogoutOtherSessions", logoutOtherSessions);
             super.processAction(context);
             return;
         }
         var verified = verifyContext(context, true);
         if (verified == null) return;
 
+        boolean hasPassword = verified.hasPassword() || PhoneAccounts.hasPassword(context.getUser());
+        context.form().setAttribute("cnPasswordMode", hasPassword ? "update" : "set");
+        context.form().setAttribute("cnLogoutOtherSessions", logoutOtherSessions);
+
         super.processAction(context);
         if (context.getStatus() != RequiredActionContext.Status.SUCCESS) return;
 
-        var formData = context.getHttpRequest().getDecodedFormParameters();
-        boolean logoutOtherSessions = "on".equals(formData.getFirst("logout-sessions"));
         long completedAt = Instant.now().getEpochSecond();
         var user = context.getUser();
         var target = user instanceof CachedUserModel cached ? cached.getDelegateForUpdate() : user;
@@ -129,7 +139,8 @@ public final class CnUpdatePasswordAction extends UpdatePassword {
             context.failure("cnAccountMismatch");
             return null;
         }
-        boolean dbHasPassword = serializeWrite && !ticket.hasPassword()
+        // Always serialize ticketed password writes per subject so both first-set TOCTOU and concurrent cn_pwd_op merges are atomic.
+        boolean dbHasPassword = serializeWrite
                 && PhoneNumberStore.lockPasswordActionAndHasPassword(context.getSession(), context.getRealm(), user.getId());
         String freshSubject = auth.getAuthNote(CnLoginAuthenticator.FRESH_AUTH_SUBJECT);
         String freshMethod = auth.getAuthNote(CnLoginAuthenticator.FRESH_AUTH_METHOD);

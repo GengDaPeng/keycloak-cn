@@ -506,8 +506,9 @@ class AccountSecurityResourceTest {
                 new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
         // Directly seed known captcha answer for OwnPhoneResource
         String challengeId = cap.challengeId();
-        String capKey = LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, challengeId);
-        cache.put(capKey, 180, Map.of("hash", LocalCaptchaService.digest(challengeId, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        String capKey = LocalCaptchaService.exclusiveKey("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE);
+        cache.put(capKey, 180, Map.of("id", challengeId, "hash", LocalCaptchaService.digest(challengeId, "ABCDE"),
+                "until", Long.toString(Long.MAX_VALUE)));
         body(() -> ownApi.send(new OwnPhoneResource.Input(OLD_PHONE, challengeId, "ABCDE", null, null)), 200);
         clock.advance(2);
 
@@ -555,8 +556,8 @@ class AccountSecurityResourceTest {
         var cap = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
                 new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
         String cid = cap.challengeId();
-        cache.put(LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, cid), 180,
-                Map.of("hash", LocalCaptchaService.digest(cid, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        cache.put(LocalCaptchaService.exclusiveKey("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE), 180,
+                Map.of("id", cid, "hash", LocalCaptchaService.digest(cid, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
         assertEquals(Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"),
                 body(() -> ownApi.send(new OwnPhoneResource.Input(OLD_PHONE, cid, "ABCDE", null, null)), 503));
 
@@ -618,6 +619,63 @@ class AccountSecurityResourceTest {
         var limited = body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_02", proof2, "13900007713", "10.0.0.11")), 429);
         assertEquals("rate_limited", limited.get("error"));
         assertEquals("phone_probe", limited.get("limitScope"));
+
+        // maxPhoneProbes hard upper bound is 3 (4 fails closed with 503 unavailable)
+        config.put("cn_account_security_max_phone_probes", "4");
+        assertEquals(Map.of("error", "unavailable"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_02", proof2, "13900007714", "10.0.0.11")), 503));
+        config.remove("cn_account_security_max_phone_probes");
+        config.remove("cn_account_security_phone_probe_max_per_minute");
+
+        // Available numbers encountering NOT_SENT still consume the per-proof 3-distinct-phone probe budget!
+        clock.advance(61);
+        newPhoneOccupied = false;
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", "10.0.0.12")), 200);
+        verify(sender, times(3)).send(sent.capture());
+        String proof3 = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", sent.getValue().code())), 200).get("proofToken");
+        doThrow(new SmsDeliveryException(SmsDeliveryException.Outcome.NOT_SENT, "rejected")).when(sender).send(any());
+        // 3 distinct available phones all return 503 NOT_SENT (refunding SMS quota, keeping probe history)
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", proof3, "13900008801", "10.0.0.12")), 503);
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", proof3, "13900008802", "10.0.0.12")), 503);
+        body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", proof3, "13900008803", "10.0.0.12")), 503);
+        // 4th distinct phone is blocked BEFORE DB occupancy check and revokes the proof!
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_probe_03", proof3, "13900008804", "10.0.0.12")), 403));
+    }
+
+    @Test void sendNewLeaseLossAndConcurrentConfirmPreventStaleOtpPublication() throws Exception {
+        var sent = ArgumentCaptor.forClass(SmsSender.Message.class);
+        body(() -> api.sendOld(new AccountSecurityResource.OldSendInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", "10.0.0.21")), 200);
+        verify(sender).send(sent.capture());
+        String proofToken = (String) body(() -> api.verifyOld(
+                new AccountSecurityResource.OldVerifyInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", sent.getValue().code())), 200).get("proofToken");
+        String proofKey = "cn:phone-change:proof:" + Crypto.sha256(proofToken);
+        String inflightKey = proofKey + ":inflight";
+        String newOtpKey = "cn:phone-change:new-otp:" + Crypto.sha256(proofToken + "\n" + NEW_PHONE);
+
+        // Case A: Lease expires during slow SMS and another holder takes over -> stale caller must NOT publish OTP or return 200
+        doAnswer(inv -> {
+            cache.put(inflightKey, 30, Map.of("owner", "newer-holder"));
+            return null;
+        }).when(sender).send(any());
+        assertEquals(Map.of("error", "proof_busy"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", proofToken, NEW_PHONE, "10.0.0.21")), 409));
+        assertFalse(cache.contains(newOtpKey));
+        // Newer holder's lease must NOT have been deleted by stale caller's finally block!
+        assertEquals(Map.of("owner", "newer-holder"), cache.get(inflightKey));
+        cache.remove(inflightKey);
+
+        // Case B: confirmNew consumes proof while a resend is in-flight -> resend must return 403 proof_invalid and NOT publish OTP
+        doAnswer(inv -> {
+            cache.put(proofKey + ":used", 600, Map.of("used", "1"));
+            cache.remove(proofKey);
+            return null;
+        }).when(sender).send(any());
+        clock.advance(61);
+        assertEquals(Map.of("error", "proof_invalid"),
+                body(() -> api.sendNew(new AccountSecurityResource.NewSendInput(SUBJECT, "WEB", LOGIN_REF, "op_lease_01", proofToken, NEW_PHONE, "10.0.0.21")), 403));
+        assertFalse(cache.contains(newOtpKey));
     }
 
     @Test void sendNewUsesInfinispanInflightMutexWithoutPgLock() throws Exception {
@@ -657,24 +715,40 @@ class AccountSecurityResourceTest {
         when(foreignSess.getUser()).thenReturn(otherUser);
         var offlineSess = mock(UserSessionModel.class);
         when(offlineSess.getId()).thenReturn("sess-offline");
+        when(offlineSess.getUser()).thenReturn(user);
+        var linkedOfflineSess = mock(UserSessionModel.class);
+        when(linkedOfflineSess.getId()).thenReturn("sess-keep");
+        when(linkedOfflineSess.getUser()).thenReturn(user);
+        var foreignOfflineSess = mock(UserSessionModel.class);
+        when(foreignOfflineSess.getId()).thenReturn("sess-offline-foreign");
+        when(foreignOfflineSess.getUser()).thenReturn(otherUser);
 
         when(session.sessions().getUserSession(realm, "sess-keep")).thenReturn(keepSess);
         when(session.sessions().getUserSession(realm, "sess-other")).thenReturn(otherSess);
         when(session.sessions().getUserSession(realm, "sess-foreign")).thenReturn(foreignSess);
+        when(session.sessions().getUserSession(realm, "sess-offline")).thenReturn(null);
+        when(session.sessions().getUserSession(realm, "sess-offline-foreign")).thenReturn(null);
+        when(session.sessions().getOfflineUserSession(realm, "sess-other")).thenReturn(null);
+        when(session.sessions().getOfflineUserSession(realm, "sess-foreign")).thenReturn(null);
+        when(session.sessions().getOfflineUserSession(realm, "sess-offline")).thenReturn(offlineSess);
+        when(session.sessions().getOfflineUserSession(realm, "sess-offline-foreign")).thenReturn(foreignOfflineSess);
         when(session.sessions().getUserSessionsStream(realm, user)).thenAnswer(c -> Stream.of(keepSess, otherSess));
-        when(session.sessions().getOfflineUserSessionsStream(realm, user)).thenAnswer(c -> Stream.of(offlineSess));
+        when(session.sessions().getOfflineUserSessionsStream(realm, user)).thenAnswer(c -> Stream.of(offlineSess, linkedOfflineSess));
 
         try (var authMgr = mockStatic(AuthenticationManager.class)) {
-            // 1. revoke-others with valid keepIdpSessionId keeps only sess-keep and revokes sess-other + offline
+            // 1. revoke-others with valid keepIdpSessionId keeps only sess-keep, backchannel-logouts other online + unlinked offline,
+            // and removes linked offline without tearing down the kept online session
             var resKeep = body(() -> api.revokeOtherSessions(new AccountSecurityResource.RevokeSessionsInput(
                     SUBJECT, "WEB", LOGIN_REF, "op_rev_01", "sess-keep", null)), 200);
             assertEquals("COMPLETED", resKeep.get("status"));
             assertEquals(1, resKeep.get("revokedOnlineSessions"));
-            assertEquals(1, resKeep.get("revokedOfflineSessions"));
+            assertEquals(2, resKeep.get("revokedOfflineSessions"));
             assertEquals("sess-keep", resKeep.get("keptIdpSessionId"));
-            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(otherSess), any(), any(), any(), eq(true)));
-            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(keepSess), any(), any(), any(), eq(true)), never());
-            verify(session.sessions()).removeOfflineUserSession(realm, offlineSess);
+            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(otherSess), any(), any(), any(), eq(true), eq(false)));
+            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(offlineSess), any(), any(), any(), eq(true), eq(true)));
+            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(keepSess), any(), any(), any(), anyBoolean(), anyBoolean()), never());
+            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(linkedOfflineSess), any(), any(), any(), anyBoolean(), anyBoolean()), never());
+            verify(session.sessions()).removeOfflineUserSession(realm, linkedOfflineSess);
 
             // 2. Foreign or missing keepIdpSessionId returns 403 session_mismatch
             assertEquals(Map.of("error", "session_mismatch"), body(() -> api.revokeOtherSessions(
@@ -682,21 +756,30 @@ class AccountSecurityResourceTest {
             assertEquals(Map.of("error", "session_mismatch"), body(() -> api.revokeOtherSessions(
                     new AccountSecurityResource.RevokeSessionsInput(SUBJECT, "WEB", LOGIN_REF, "op_rev_03", "sess-missing", null)), 403));
 
-            // 3. revoke-all with null onlyIdpSessionId revokes ALL online + offline sessions (even for disabled user!)
+            // 3. revoke-all with null onlyIdpSessionId revokes ALL online + offline sessions via offline-aware backchannelLogout (even for disabled user!)
             when(user.isEnabled()).thenReturn(false);
             var resAll = body(() -> api.revokeAllSessions(new AccountSecurityResource.RevokeSessionsInput(
                     SUBJECT, "APP", LOGIN_REF, "op_rev_04", null, null)), 200);
             assertEquals(2, resAll.get("revokedOnlineSessions"));
-            assertEquals(1, resAll.get("revokedOfflineSessions"));
+            assertEquals(2, resAll.get("revokedOfflineSessions"));
             assertNull(resAll.get("keptIdpSessionId"));
+            authMgr.verify(() -> AuthenticationManager.backchannelLogout(eq(session), eq(realm), eq(linkedOfflineSess), any(), any(), any(), eq(true), eq(true)));
 
-            // 4. revoke-all with onlyIdpSessionId revokes only that single session and rejects foreign owner
+            // 4. revoke-all with onlyIdpSessionId revokes online, offline-only, or both, and rejects foreign online/offline owner
             var resOnly = body(() -> api.revokeAllSessions(new AccountSecurityResource.RevokeSessionsInput(
                     SUBJECT, "APP", LOGIN_REF, "op_rev_05", null, "sess-other")), 200);
             assertEquals(1, resOnly.get("revokedOnlineSessions"));
             assertEquals(0, resOnly.get("revokedOfflineSessions"));
+
+            var resOfflineOnly = body(() -> api.revokeAllSessions(new AccountSecurityResource.RevokeSessionsInput(
+                    SUBJECT, "APP", LOGIN_REF, "op_rev_05b", null, "sess-offline")), 200);
+            assertEquals(0, resOfflineOnly.get("revokedOnlineSessions"));
+            assertEquals(1, resOfflineOnly.get("revokedOfflineSessions"));
+
             assertEquals(Map.of("error", "session_mismatch"), body(() -> api.revokeAllSessions(
                     new AccountSecurityResource.RevokeSessionsInput(SUBJECT, "APP", LOGIN_REF, "op_rev_06", null, "sess-foreign")), 403));
+            assertEquals(Map.of("error", "session_mismatch"), body(() -> api.revokeAllSessions(
+                    new AccountSecurityResource.RevokeSessionsInput(SUBJECT, "APP", LOGIN_REF, "op_rev_06b", null, "sess-offline-foreign")), 403));
 
             // 5. Service account cannot be targeted
             when(session.users().getUserById(realm, "sa-user")).thenReturn(service);
@@ -729,7 +812,7 @@ class AccountSecurityResourceTest {
         assertEquals(Map.of("error", "not_found"), body(() -> api.registration("ServiceRef01"), 404));
     }
 
-    @Test void ownPhoneCaptchaRateLimitAndPreviousChallengeEviction() {
+    @Test void ownPhoneCaptchaRateLimitSharesAcrossTargetPhonesAndReplacesAtomically() {
         config.put("cn_own_phone_clients", "jwxt-web");
         config.put("cn_own_phone_captcha_max_per_source", "2");
         config.put("cn_own_phone_captcha_rate_window_seconds", "60");
@@ -739,17 +822,19 @@ class AccountSecurityResourceTest {
         humanToken.issuedFor("jwxt-web");
         auth = new AuthResult(user, null, humanToken, browserClient);
 
+        String activeKey = LocalCaptchaService.exclusiveKey("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE);
         var c1 = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
                 new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
-        String c1Key = LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, c1.challengeId());
-        assertTrue(cache.contains(c1Key));
+        assertEquals(c1.challengeId(), cache.get(activeKey).get("id"));
 
         var c2 = (LocalCaptchaService.Challenge) call(() -> ownApi.captcha(
                 new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 200).getEntity();
-        assertFalse(cache.contains(c1Key));
-        assertTrue(cache.contains(LocalCaptchaService.key("own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, c2.challengeId())));
+        assertEquals(c2.challengeId(), cache.get(activeKey).get("id"));
+        assertFalse(new LocalCaptchaService(cache, clock).consumeExclusive(
+                cache, "own-phone\nrealm\n" + SUBJECT + "\n" + OLD_PHONE, c1.challengeId(), "ABCDE"));
 
-        var limited = body(() -> ownApi.captcha(new OwnPhoneResource.Input(OLD_PHONE, null, null, null, null)), 429);
+        // Switching to a DIFFERENT target phone MUST still hit the same subject-scoped CAPTCHA rate limit!
+        var limited = body(() -> ownApi.captcha(new OwnPhoneResource.Input(NEW_PHONE, null, null, null, null)), 429);
         assertEquals("rate_limited", limited.get("error"));
         assertEquals("captcha_source", limited.get("limitScope"));
     }

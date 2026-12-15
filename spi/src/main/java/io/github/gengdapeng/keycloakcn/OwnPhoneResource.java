@@ -35,6 +35,7 @@ public final class OwnPhoneResource implements RealmResourceProvider {
     public record Input(String phone, String challengeId, String captcha, String requestId, String code) {}
     private record Owner(RealmModel realm, AuthResult auth, CnSettings policy, CnSettings settings, String phone) {
         String subject() { return auth.user().getId(); }
+        String rateScope() { return "own-phone\n" + realm.getId() + "\n" + subject(); }
         String scope() { return "own-phone\n" + realm.getId() + "\n" + subject() + "\n" + phone; }
     }
 
@@ -52,8 +53,7 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }
-        String scope = owner.scope();
-        String rateKey = "cn:captcha:rate:" + Crypto.sha256(scope);
+        String rateKey = "cn:captcha:rate:" + Crypto.sha256(owner.rateScope());
         var rateDecision = PhoneOtp.forSession(session).reserveRate(rateKey, "captcha_source", maxPerSource, rateWindowSeconds);
         if (rateDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
             return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
@@ -62,16 +62,14 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         if (rateDecision instanceof PhoneOtp.QuotaResult.Contended) {
             return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
         }
-        var cache = session.singleUseObjects();
-        var captchaService = new LocalCaptchaService(cache);
-        String latestKey = "cn:captcha:latest:" + Crypto.sha256(scope);
-        var previous = cache.get(latestKey);
-        if (previous != null) {
-            captchaService.consume(scope, previous.get("id"), null);
+        var quotaStore = PhoneOtp.quotaStore(session);
+        try {
+            var challenge = new LocalCaptchaService(session.singleUseObjects(), quotaStore.clock())
+                    .createExclusive(quotaStore, owner.scope(), captchaTtl);
+            return response(200, challenge);
+        } catch (IllegalStateException e) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
         }
-        var challenge = captchaService.create(scope, captchaTtl);
-        cache.put(latestKey, captchaTtl, Map.of("id", challenge.challengeId()));
-        return response(200, challenge);
     }
 
     @POST
@@ -79,8 +77,9 @@ public final class OwnPhoneResource implements RealmResourceProvider {
     public Response send(Input input) {
         Owner owner = authorize(input);
         var settings = owner.settings();
-        var cache = session.singleUseObjects();
-        if (!new LocalCaptchaService(cache).consume(owner.scope(), input.challengeId(), input.captcha())) {
+        var quotaStore = PhoneOtp.quotaStore(session);
+        if (!new LocalCaptchaService(session.singleUseObjects(), quotaStore.clock())
+                .consumeExclusive(quotaStore, owner.scope(), input.challengeId(), input.captcha())) {
             return failure(403, "captcha_invalid");
         }
         SmsSender sender;
@@ -99,12 +98,15 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         } catch (IllegalArgumentException e) {
             return failure(503, "unavailable");
         }
-        var original = PhoneNumberStore.readShortTx(session, owner.realm().getId(), worker -> {
+        String realmId = owner.realm().getId();
+        String subject = owner.subject();
+        String targetPhone = owner.phone();
+        var original = PhoneNumberStore.readShortTx(session, realmId, worker -> {
             var workerRealm = worker.getContext().getRealm();
             var workerAccounts = new PhoneAccounts(worker, workerRealm, phoneAttr);
             var workerStore = workerAccounts.store();
-            var snap = workerStore.readForSend(owner.subject());
-            if (snap == null || workerAccounts.unavailableTo(workerStore, owner.phone(), owner.subject())) {
+            var snap = workerStore.readForSend(subject);
+            if (snap == null || workerAccounts.unavailableTo(workerStore, targetPhone, subject)) {
                 return null;
             }
             return snap;
@@ -113,7 +115,7 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         var otp = PhoneOtp.forSession(session);
         String source = session.getContext().getConnection() == null
                 ? null : session.getContext().getConnection().getRemoteAddr();
-        var decision = otp.reserveQuota(owner.realm().getId(), owner.phone(), source, quota);
+        var decision = otp.reserveQuota(realmId, targetPhone, source, quota);
         if (decision instanceof PhoneOtp.QuotaResult.Denied denied) {
             return response(429, Map.of("error", "send_cooldown", "limitScope", denied.limitScope(),
                     "retryAfterSeconds", denied.retryAfterSeconds()));
@@ -124,9 +126,16 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         var reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
         String id = Crypto.randomHex(16);
         String code = PhoneOtp.code();
-        var state = otp.create(id, owner.phone(), code, ttl, attempts);
+        var state = otp.create(id, targetPhone, code, ttl, attempts);
+        String targetOtpKey = otpKey(owner, id);
+        String origPhone = original.phone();
+        String origRev = original.revision();
+
+        // Release any outer request JDBC connection lazily acquired by bearer auth / UserProfile before blocking HTTP.
+        PhoneNumberStore.releaseRequestTransaction(session);
+
         try {
-            SyncSmsDispatcher.send(sender, new SmsSender.Message(id, owner.phone(), code, "own-phone", ttl));
+            SyncSmsDispatcher.send(sender, new SmsSender.Message(id, targetPhone, code, "own-phone", ttl));
         } catch (SmsDeliveryException e) {
             if (e.outcome() == SmsDeliveryException.Outcome.NOT_SENT) {
                 PhoneOtp.releaseWithRetry(session, reservation);
@@ -141,9 +150,9 @@ public final class OwnPhoneResource implements RealmResourceProvider {
         }
         var data = new HashMap<>(PhoneOtp.encode(state));
         data.put("attribute", phoneAttr);
-        data.put("originalPhone", original.phone());
-        data.put("originalRev", original.revision());
-        cache.put(otpKey(owner, id), ttl, data);
+        data.put("originalPhone", origPhone);
+        data.put("originalRev", origRev);
+        ActionTicketStore.writeImmediate(session, objects -> objects.put(targetOtpKey, ttl, data));
         return response(200, Map.of("requestId", id, "expiresIn", ttl));
     }
 

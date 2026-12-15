@@ -742,5 +742,29 @@ class SecurityPrimitivesTest {
         // Cooldown slot for 13900009994 must have been refunded on Contended!
         assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
                 otp.reserveQuota("realm", "13900009994", "10.0.0.9", policy));
+
+        // 6. Existing longer cooldown until is not truncated by a shorter caller policy, and transient expiry retries once
+        var longPolicy = new PhoneOtp.QuotaPolicy(120, 5, 10, 10, 300, 50);
+        var shortPolicy = new PhoneOtp.QuotaPolicy(30, 5, 10, 10, 300, 50);
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                otp.reserveQuota("realm", "13900009995", "10.0.0.10", longPolicy));
+        clock.advance(20);
+        var preserved = assertInstanceOf(PhoneOtp.QuotaResult.Denied.class,
+                otp.reserveQuota("realm", "13900009995", "10.0.0.10", shortPolicy));
+        assertEquals(100, preserved.retryAfterSeconds());
+
+        var onceConflict = new java.util.concurrent.atomic.AtomicBoolean(true);
+        PhoneOtp.QuotaStore transientExpired = new PhoneOtp.QuotaStore() {
+            @Override public Map<String, String> get(String key) { return store.get(key); }
+            @Override public boolean putIfAbsent(String key, Map<String, String> value, long ttlSeconds) {
+                if (key.startsWith("cn:otp:send:") && onceConflict.compareAndSet(true, false)) return false;
+                return store.putIfAbsent(key, value, ttlSeconds);
+            }
+            @Override public boolean replace(String key, Map<String, String> e, Map<String, String> n, long ttl) { return store.replace(key, e, n, ttl); }
+            @Override public boolean remove(String key, Map<String, String> e) { return store.remove(key, e); }
+            @Override public java.time.Clock clock() { return clock; }
+        };
+        assertInstanceOf(PhoneOtp.QuotaResult.Admitted.class,
+                new PhoneOtp(store, transientExpired, clock).reserveQuota("realm", "13900009996", "10.0.0.11", shortPolicy));
     }
 }

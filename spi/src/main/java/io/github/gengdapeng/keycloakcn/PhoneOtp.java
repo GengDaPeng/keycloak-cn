@@ -442,18 +442,30 @@ final class PhoneOtp {
 
         String cooldownKey = "cn:otp:send:" + phoneHash;
         long cooldownUntil = now + policy.cooldownSeconds();
-        if (!quotaStore.putIfAbsent(cooldownKey,
-                Map.of("owner", ownerId, "until", Long.toString(cooldownUntil)),
-                policy.cooldownSeconds())) {
+        var cooldownVal = Map.of("owner", ownerId, "until", Long.toString(cooldownUntil));
+        if (!quotaStore.putIfAbsent(cooldownKey, cooldownVal, policy.cooldownSeconds())) {
             var existing = quotaStore.get(cooldownKey);
-            long existingUntil = existing == null ? 0L : parseLong(existing.get("until"), 0L);
-            int retryAfter = existingUntil > now
-                    ? (int) Math.clamp(existingUntil - now, 1L, policy.cooldownSeconds())
-                    : policy.cooldownSeconds();
-            return new QuotaResult.Denied("phone_cooldown", retryAfter);
+            if (existing == null) {
+                // Key expired between putIfAbsent conflict and get: retry once in place before denying.
+                if (!quotaStore.putIfAbsent(cooldownKey, cooldownVal, policy.cooldownSeconds())) {
+                    existing = quotaStore.get(cooldownKey);
+                } else {
+                    existing = null;
+                    acquired.add(new ReservedSlot(SlotKind.COOLDOWN, cooldownKey, ownerId, "",
+                            policy.cooldownSeconds(), cooldownUntil));
+                }
+            }
+            if (acquired.isEmpty()) {
+                long existingUntil = existing == null ? 0L : parseLong(existing.get("until"), 0L);
+                int retryAfter = existingUntil > now
+                        ? (int) Math.min(Integer.MAX_VALUE, Math.max(1L, existingUntil - now))
+                        : policy.cooldownSeconds();
+                return new QuotaResult.Denied("phone_cooldown", retryAfter);
+            }
+        } else {
+            acquired.add(new ReservedSlot(SlotKind.COOLDOWN, cooldownKey, ownerId, "",
+                    policy.cooldownSeconds(), cooldownUntil));
         }
-        acquired.add(new ReservedSlot(SlotKind.COOLDOWN, cooldownKey, ownerId, "",
-                policy.cooldownSeconds(), cooldownUntil));
 
         // Per-phone hourly and daily caps ALWAYS use exact rolling windows across every hour/day boundary (up to 200).
         var hourResult = acquirePhoneRolling("cn:otp:ph:" + phoneHash, policy.maxPerPhoneHour(), 3600, ownerId);

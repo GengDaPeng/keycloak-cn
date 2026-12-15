@@ -110,7 +110,7 @@ async function begin(options = {}) {
   const nonce = randomBytes(18).toString("base64url");
   const client = options.client || "cn-e2e";
   const query = new URLSearchParams({
-    client_id: client, redirect_uri: redirectUri, response_type: "code", scope: "openid",
+    client_id: client, redirect_uri: redirectUri, response_type: "code", scope: options.scope || "openid",
     state, nonce, code_challenge_method: "S256", ui_locales: options.locale || "zh-CN",
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
   });
@@ -1261,7 +1261,14 @@ async function verifyWave2AccountSecurityAndConsent() {
     await visible(setPwdFlow.page, "#kc-passwd-update-form");
     await text(setPwdFlow.page, "#kc-page-title", /设置登录密码/);
     assert.equal(await setPwdFlow.page.getByRole("checkbox").isChecked(), false);
+    // Validation failure (mismatched confirm) must preserve "set" title and unchecked default!
     const firstSetPass = password + "-firstset";
+    await setPwdFlow.page.locator("#password-new").fill(firstSetPass);
+    await setPwdFlow.page.locator("#password-confirm").fill(firstSetPass + "-mismatch");
+    await setPwdFlow.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
+    await visible(setPwdFlow.page, "#input-error-password-confirm");
+    await text(setPwdFlow.page, "#kc-page-title", /设置登录密码/);
+    assert.equal(await setPwdFlow.page.getByRole("checkbox").isChecked(), false);
     await setPwdFlow.page.locator("#password-new").fill(firstSetPass);
     await setPwdFlow.page.locator("#password-confirm").fill(firstSetPass);
     await setPwdFlow.page.locator("#kc-passwd-update-form [type=submit]:not([name=cancel-aia])").click();
@@ -1358,13 +1365,31 @@ async function verifyWave2AccountSecurityAndConsent() {
     assert.equal(raceStatuses.find(s => s.status === "FAILED").reason, "reauth_required");
     pass("subject-bound UPDATE_PASSWORD AIA verifies existing-password update, AIA cancellation, passwordless first-set (fresh, SSO fixed-phone SMS, and concurrent 2-ticket race), durable cn_pwd_op receipt, and cross-subject SSO hijack block");
 
-    // 5g. Controlled session revocation endpoints: revoke-others (with keepIdpSessionId) and revoke-all
+    // 5g. Controlled session revocation endpoints: revoke-others (with keepIdpSessionId), offline token revocation, and revoke-all
     const revSess1 = await begin(browserClient);
     await accountLogin(revSess1.page, "sec-member", secMemberNewPass);
     const revTok1 = await exchange(revSess1);
     const revSess2 = await begin(browserClient);
     await accountLogin(revSess2.page, "sec-member", secMemberNewPass);
     const revTok2 = await exchange(revSess2);
+    // Issue an offline session as well to verify offline-aware targeted & bulk revocation!
+    const offlineSess = await begin({ ...browserClient, scope: "openid offline_access" });
+    await accountLogin(offlineSess.page, "sec-member", secMemberNewPass);
+    const offlineTok = await exchange(offlineSess);
+    // Targeted onlyIdpSessionId revokes both online & offline records for offlineSess!
+    const revOnlyOfflineRes = await sec("sessions/revoke-all", {
+      subject: secMemberSub, channel: "APP", platformLoginRef: loginRef, operationId: "op_rev_e2e_offline",
+      onlyIdpSessionId: offlineTok.session_state,
+    });
+    assert.equal(revOnlyOfflineRes.status, "COMPLETED");
+    assert.ok(revOnlyOfflineRes.revokedOfflineSessions >= 1);
+    const offlineCheck = await fetch(oidc + "/token", {
+      method: "POST",
+      body: new URLSearchParams({ client_id: "jwxt-browser", client_secret: browserSecret, grant_type: "refresh_token", refresh_token: offlineTok.refresh_token }),
+    });
+    assert.equal((await (await status(offlineCheck, 400, "revoked offline session")).json()).error, "invalid_grant");
+    await offlineSess.context.close();
+
     const revOthersRes = await sec("sessions/revoke-others", {
       subject: secMemberSub, channel: "WEB", platformLoginRef: loginRef, operationId: "op_rev_e2e_1",
       keepIdpSessionId: revTok1.session_state,

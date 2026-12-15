@@ -195,8 +195,16 @@ class SmsContractTest {
                         "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"LimitExceeded.PhoneNumberDailyLimit\",\"Message\":\"limit\"}]}}");
                 case "/status-internal" -> TestHttpServer.json(exchange, 200,
                         "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"InternalError.OtherError\",\"Message\":\"internal\"}]}}");
+                case "/status-req-time" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"InternalError.RequestTimeException\",\"Message\":\"skew\"}]}}");
+                case "/status-unknown-code" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"FutureVendor.UnrecognizedCode\",\"Message\":\"mystery\"}]}}");
                 case "/top-error" -> TestHttpServer.json(exchange, 200,
                         "{\"Response\":{\"Error\":{\"Code\":\"AuthFailure.SignatureFailure\",\"Message\":\"bad sig\"}}}");
+                case "/top-sig-internal" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"InternalError.SigVerificationFail\",\"Message\":\"bad sig\"}}}");
+                case "/top-unknown-code" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"FailedOperation.OtherError\",\"Message\":\"ambiguous\"}}}");
                 case "/top-internal" -> TestHttpServer.json(exchange, 200,
                         "{\"Response\":{\"Error\":{\"Code\":\"InternalError\",\"Message\":\"internal\"}}}");
                 case "/empty-status" -> TestHttpServer.json(exchange, 200,
@@ -209,10 +217,18 @@ class SmsContractTest {
 
             assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/biz-reject")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/status-req-time")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/status-internal")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/status-unknown-code")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-error")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-sig-internal")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-unknown-code")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
                     assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-internal")).send(message())).outcome());
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN,

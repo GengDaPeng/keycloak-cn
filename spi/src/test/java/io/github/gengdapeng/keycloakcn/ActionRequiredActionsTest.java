@@ -116,14 +116,23 @@ class ActionRequiredActionsTest {
         return ticket;
     }
 
-    @Test void updatePasswordNonAiaPassesThroughWithoutTicket() {
+    @Test void updatePasswordNonAiaPassesThroughAndSetsModeForPasswordlessAndValidationErrors() {
         var action = new CnUpdatePasswordAction();
         assertEquals(10, action.order());
         assertInstanceOf(CnUpdatePasswordAction.class, action.create(session));
         assertNotEquals(-1, action.getMaxAuthAge(session));
+        userAHasPassword = false;
         action.requiredActionChallenge(context);
+        verify(form).setAttribute("cnPasswordMode", "set");
         verify(context).challenge(any());
         verify(context, never()).failure(anyString());
+
+        // Validation failure on POST (mismatched confirm) must preserve set mode and user's logout-sessions choice
+        formData.putSingle("password-new", "StrongPass!123");
+        formData.putSingle("password-confirm", "Different!123");
+        action.processAction(context);
+        verify(form, times(2)).setAttribute("cnPasswordMode", "set");
+        verify(form).setAttribute("cnLogoutOtherSessions", false);
     }
 
     @Test void updatePasswordPasswordedRequiresFreshPasswordAndCommitsReceipt() {
@@ -154,13 +163,14 @@ class ActionRequiredActionsTest {
         assertEquals(RequiredActionContext.Status.CHALLENGE, status);
         assertNotNull(store.loadActive(ticket.ticketId()));
 
-        // Valid confirm updates password and commits COMPLETED after tx commit
+        // Valid confirm updates password, acquires subject lock even for hasPassword=true, and commits COMPLETED
         formData.putSingle("password-confirm", "StrongPass!123");
         formData.putSingle("logout-sessions", "on");
         try (var pns = mockStatic(PhoneNumberStore.class)) {
             action.processAction(context);
             assertEquals(RequiredActionContext.Status.SUCCESS, status);
             verify(userA.credentialManager()).updateCredential(any(CredentialInput.class));
+            pns.verify(() -> PhoneNumberStore.lockPasswordActionAndHasPassword(session, realm, SUBJECT_A));
             pns.verify(() -> PhoneNumberStore.recordPasswordOperation(
                     eq(session), eq(realm), eq(userA), eq(SUBJECT_A), eq("bff"),
                     eq(ticket.ticketId()), eq("op-pwd-01"), anyLong(), eq(true)));

@@ -242,8 +242,8 @@ class AppAuthResourceTest {
         matches(user);
         String id = "a".repeat(32);
         error(() -> send(PHONE, "one", null, null), 403, "captcha_required");
-        String key = LocalCaptchaService.key("app-auth\nrealm\nbff\none", id);
-        cache.put(key, 180, Map.of("hash", LocalCaptchaService.digest(id, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
+        String key = LocalCaptchaService.exclusiveKey("app-auth\nrealm\nbff\none");
+        cache.put(key, 180, Map.of("id", id, "hash", LocalCaptchaService.digest(id, "ABCDE"), "until", Long.toString(Long.MAX_VALUE)));
         error(() -> send(PHONE, "two", id, "ABCDE"), 403, "captcha_required");
         var previous = install(300);
         assertEquals(Map.of("status", "SENT", "expiresIn", 300, "cooldownSeconds", 60),
@@ -563,20 +563,41 @@ class AppAuthResourceTest {
     @Test void captchaRateLimitAndPreviousChallengeEviction() {
         config.put("cn_app_auth_captcha_max_per_source", "3");
         config.put("cn_app_auth_captcha_rate_window_seconds", "60");
+        String activeKey = LocalCaptchaService.exclusiveKey("app-auth\nrealm\nbff\nsrc-cap");
         var first = (LocalCaptchaService.Challenge) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200).getEntity();
-        String firstKey = LocalCaptchaService.key("app-auth\nrealm\nbff\nsrc-cap", first.challengeId());
-        assertTrue(cache.contains(firstKey));
+        assertEquals(first.challengeId(), cache.get(activeKey).get("id"));
 
         var second = (LocalCaptchaService.Challenge) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200).getEntity();
-        // First challenge must be evicted immediately when a new challenge is issued for the same source
-        assertFalse(cache.contains(firstKey));
-        assertTrue(cache.contains(LocalCaptchaService.key("app-auth\nrealm\nbff\nsrc-cap", second.challengeId())));
+        // Exclusive single-active key atomically replaces the previous challenge so first.challengeId() is immediately unusable
+        assertEquals(second.challengeId(), cache.get(activeKey).get("id"));
+        assertFalse(new LocalCaptchaService(cache, clock).consumeExclusive(cache, "app-auth\nrealm\nbff\nsrc-cap", first.challengeId(), "ABCDE"));
 
         call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 200);
         @SuppressWarnings("unchecked")
         var limited = (Map<String, Object>) call(() -> api.captcha(new AppAuthResource.CaptchaInput("src-cap")), 429).getEntity();
         assertEquals("rate_limited", limited.get("error"));
         assertEquals("captcha_source", limited.get("limitScope"));
+    }
+
+    @Test void serviceAccountTargetIsSuppressedOnSendAndRejectedOnAuthenticate() throws Exception {
+        config.put("cn_app_auth_captcha_policy", "never");
+        var saTarget = mock(UserModel.class);
+        when(saTarget.getId()).thenReturn("sa-target");
+        when(saTarget.isEnabled()).thenReturn(true);
+        when(saTarget.isServiceAccount()).thenReturn(true);
+        when(saTarget.getAttributeStream(PhoneAccounts.DEFAULT_ATTRIBUTE)).thenAnswer(c -> Stream.of(PHONE));
+        when(saTarget.getAttributeStream(PhoneAccounts.VERIFIED)).thenAnswer(c -> Stream.of("true"));
+        matches(saTarget);
+
+        // Send silently suppresses service account target (zero SMS dispatched)
+        call(() -> send(PHONE, "sa-src", null, null), 200);
+        verifyNoInteractions(sender);
+        assertEquals("true", cache.get(KEY).get("suppressed"));
+
+        // Even with a pre-installed non-suppressed OTP, authenticate refuses to authenticate a service account
+        install(300);
+        error(() -> authenticate(CODE, "sa-src", null), 403, "account_unavailable");
+        assertTrue(events.constructed().isEmpty());
     }
 
     @Test void riskFreeSlotNotConsumedOnRateLimitAndRefundedOnNotSent() throws Exception {

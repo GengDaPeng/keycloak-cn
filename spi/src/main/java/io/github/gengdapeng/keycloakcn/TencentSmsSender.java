@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import org.keycloak.util.JsonSerialization;
 
 /**
@@ -29,6 +30,62 @@ public final class TencentSmsSender implements SmsSender {
     private static final String CONTENT_TYPE = "application/json; charset=utf-8";
     private static final DateTimeFormatter UTC_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT)
             .withZone(ZoneOffset.UTC);
+
+    /**
+     * Documented Tencent Cloud SMS (2021-01-11 SendSms) pre-dispatch rejection codes where no SMS was sent.
+     * Unrecognized or ambiguous codes default conservatively to UNKNOWN so quota/bindings are retained.
+     */
+    private static final List<String> CONFIRMED_NOT_SENT_PREFIXES = List.of(
+            "AuthFailure.",
+            "InvalidAction.",
+            "InvalidParameter.",
+            "InvalidParameterValue.",
+            "LimitExceeded.",
+            "MissingParameter.",
+            "RequestLimitExceeded.",
+            "ResourceNotFound.",
+            "ResourceUnavailable.",
+            "UnauthorizedOperation.",
+            "UnsupportedOperation.");
+
+    private static final Set<String> CONFIRMED_NOT_SENT_EXACT = Set.of(
+            "AuthFailure",
+            "InvalidAction",
+            "InvalidParameter",
+            "InvalidParameterValue",
+            "LimitExceeded",
+            "MissingParameter",
+            "RequestLimitExceeded",
+            "ResourceNotFound",
+            "ResourceUnavailable",
+            "UnauthorizedOperation",
+            "UnsupportedOperation",
+            "UnsupportedProtocol",
+            "UnsupportedRegion",
+            "FailedOperation.ContainSensitiveWord",
+            "FailedOperation.FailResolvePacket",
+            "FailedOperation.ForbidAddMarketingTemplates",
+            "FailedOperation.InsufficientBalanceInSmsPackage",
+            "FailedOperation.InsufficientPrivilege",
+            "FailedOperation.JsonParseFail",
+            "FailedOperation.MarketingSendTimeConstraint",
+            "FailedOperation.MissingSignature",
+            "FailedOperation.MissingSignatureList",
+            "FailedOperation.MissingSignatureToModify",
+            "FailedOperation.MissingTemplateList",
+            "FailedOperation.MissingTemplateToModify",
+            "FailedOperation.NotEnterpriseCertification",
+            "FailedOperation.ParametersOtherError",
+            "FailedOperation.PhoneNumberInBlacklist",
+            "FailedOperation.PhoneNumberOnBlacklist",
+            "FailedOperation.SignatureIncorrectOrUnapproved",
+            "FailedOperation.TemplateIncorrectOrUnapproved",
+            "FailedOperation.TemplateParamSetNotMatchApprovedTemplate",
+            "FailedOperation.TemplateUnapprovedOrNotExist",
+            "InternalError.JsonParseFail",
+            "InternalError.MissingParameters",
+            "InternalError.RequestTimeException",
+            "InternalError.SigVerificationFail");
 
     private final URI endpoint;
     private final String region;
@@ -80,9 +137,9 @@ public final class TencentSmsSender implements SmsSender {
         JsonNode response = root.path("Response");
         String errorCode = response.path("Error").path("Code").textValue();
         if (errorCode != null && !errorCode.isBlank()) {
-            var outcome = isAmbiguousCode(errorCode)
-                    ? SmsDeliveryException.Outcome.UNKNOWN
-                    : SmsDeliveryException.Outcome.NOT_SENT;
+            var outcome = isConfirmedNotSent(errorCode)
+                    ? SmsDeliveryException.Outcome.NOT_SENT
+                    : SmsDeliveryException.Outcome.UNKNOWN;
             throw new SmsDeliveryException(outcome, "Tencent SMS rejected request: " + errorCode);
         }
         JsonNode statusSet = response.path("SendStatusSet");
@@ -95,17 +152,22 @@ public final class TencentSmsSender implements SmsSender {
             return;
         }
         if (statusCode != null && !statusCode.isBlank()) {
-            var outcome = isAmbiguousCode(statusCode)
-                    ? SmsDeliveryException.Outcome.UNKNOWN
-                    : SmsDeliveryException.Outcome.NOT_SENT;
+            var outcome = isConfirmedNotSent(statusCode)
+                    ? SmsDeliveryException.Outcome.NOT_SENT
+                    : SmsDeliveryException.Outcome.UNKNOWN;
             throw new SmsDeliveryException(outcome, "Tencent SMS delivery failed: " + statusCode);
         }
         throw new SmsDeliveryException(SmsDeliveryException.Outcome.UNKNOWN,
                 "Tencent SMS returned an ambiguous delivery status");
     }
 
-    private static boolean isAmbiguousCode(String code) {
-        return "InternalError".equals(code) || code.startsWith("InternalError.");
+    static boolean isConfirmedNotSent(String code) {
+        if (code == null || code.isBlank()) return false;
+        if (CONFIRMED_NOT_SENT_EXACT.contains(code)) return true;
+        for (String prefix : CONFIRMED_NOT_SENT_PREFIXES) {
+            if (code.startsWith(prefix)) return true;
+        }
+        return false;
     }
 
     static String authorization(String service, String action, URI endpoint, long timestamp,
