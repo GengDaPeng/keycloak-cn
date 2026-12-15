@@ -32,6 +32,11 @@ final class CnSettings {
                 if (value == null || value.isBlank()) value = execution.get("accessKeySecret");
                 return secret(value, "KC_CN_SMS_ALIYUN_ACCESS_KEY_SECRET", fallback);
             }
+            case "sms_secret_key", "sms_tencent_secret_key" -> {
+                String value = execution.get("tencentSecretKey");
+                if (value == null || value.isBlank()) value = execution.get("secretKey");
+                return secret(value, "KC_CN_SMS_TENCENT_SECRET_KEY", fallback);
+            }
             case "sms_webhook_secret" -> {
                 return secret(execution.get("webhookSecret"), "KC_CN_SMS_WEBHOOK_SECRET", fallback);
             }

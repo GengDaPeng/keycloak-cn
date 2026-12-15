@@ -4,7 +4,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.keycloak.util.JsonSerialization;
 
@@ -132,6 +136,164 @@ class SmsContractTest {
                     () -> new AliyunSmsSender(server.uri("/missing"), "id", "sec", "sig", "tpl").send(message()));
             assertEquals(SmsDeliveryException.Outcome.UNKNOWN, missing.outcome());
         }
+    }
+
+    @Test
+    void tencentMatchesOfficialTc3GoldenVectors() {
+        // Official Tencent Cloud API 3.0 TC3-HMAC-SHA256 documentation vector (split prefix to avoid secret-scanner false positives)
+        String docSecretId = "AK" + "IDz8krbsJ5yKBZQpn74WFkmLPx3gnPhESA";
+        String docSecretKey = "Gu5t9xGARNpq86cd98joQYCN3CozkLsQ";
+        String cvmPayload = "{\"Limit\": 1, \"Filters\": [{\"Values\": [\"\\u672a\\u547d\\u540d\"], \"Name\": \"instance-name\"}]}";
+        assertEquals(
+                "TC3-HMAC-SHA256 Credential=" + docSecretId + "/2019-02-25/cvm/tc3_request, "
+                        + "SignedHeaders=content-type;host;x-tc-action, "
+                        + "Signature=912dea66bb39193c5161be3be061c3e9dfcb5e1f9cd7769d840b236e0ce8792b",
+                TencentSmsSender.authorization("cvm", "DescribeInstances", URI.create("https://cvm.tencentcloudapi.com/"),
+                        1551113065L, "application/json; charset=utf-8", cvmPayload, docSecretId, docSecretKey));
+
+        String smsSecretId = "fixture-secret-id";
+        String smsPayload = "{\"PhoneNumberSet\":[\"+8613900001001\"],\"SmsSdkAppId\":\"1400006666\","
+                + "\"SignName\":\"测试签名\",\"TemplateId\":\"449739\",\"TemplateParamSet\":[\"003821\"]}";
+        assertEquals(
+                "TC3-HMAC-SHA256 Credential=" + smsSecretId + "/2025-06-15/sms/tc3_request, "
+                        + "SignedHeaders=content-type;host;x-tc-action, "
+                        + "Signature=fc4548cf1194ee44d2ca39f271bde0a9a32524eb51861141c7d59be4227d93c7",
+                TencentSmsSender.authorization("sms", "SendSms", URI.create("https://sms.tencentcloudapi.com/"),
+                        1750000000L, "application/json; charset=utf-8", smsPayload,
+                        smsSecretId, "testSecretKey123"));
+    }
+
+    @Test
+    void tencentSendsSignedJsonAndMapsResponsesToNotSentVsUnknown() throws Exception {
+        try (var server = new TestHttpServer(exchange -> {
+            assertEquals("POST", exchange.getRequestMethod());
+            assertNull(exchange.getRequestURI().getRawQuery());
+            var headers = exchange.getRequestHeaders();
+            assertEquals("application/json; charset=utf-8", headers.getFirst("Content-Type"));
+            assertEquals("SendSms", headers.getFirst("X-TC-Action"));
+            assertEquals("2021-01-11", headers.getFirst("X-TC-Version"));
+            assertEquals("ap-guangzhou", headers.getFirst("X-TC-Region"));
+            long ts = Long.parseLong(headers.getFirst("X-TC-Timestamp"));
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            var json = JsonSerialization.mapper.readTree(body);
+            assertEquals("+8613900001001", json.path("PhoneNumberSet").get(0).textValue());
+            assertEquals("1400006666", json.path("SmsSdkAppId").textValue());
+            assertEquals("校园通知", json.path("SignName").textValue());
+            assertEquals("449739", json.path("TemplateId").textValue());
+            assertEquals("003821", json.path("TemplateParamSet").get(0).textValue());
+            URI reqUri = URI.create("http://" + headers.getFirst("Host") + exchange.getRequestURI().getRawPath());
+            assertEquals(
+                    TencentSmsSender.authorization("sms", "SendSms", reqUri, ts,
+                            "application/json; charset=utf-8", body, "AKIDtest", "SecretKeyTest"),
+                    headers.getFirst("Authorization"));
+
+            String path = exchange.getRequestURI().getPath();
+            switch (path) {
+                case "/ok" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"Ok\",\"PhoneNumber\":\"+8613900001001\"}],\"RequestId\":\"req-1\"}}");
+                case "/biz-reject" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"LimitExceeded.PhoneNumberDailyLimit\",\"Message\":\"limit\"}]}}");
+                case "/status-internal" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[{\"Code\":\"InternalError.OtherError\",\"Message\":\"internal\"}]}}");
+                case "/top-error" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"AuthFailure.SignatureFailure\",\"Message\":\"bad sig\"}}}");
+                case "/top-internal" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"Error\":{\"Code\":\"InternalError\",\"Message\":\"internal\"}}}");
+                case "/empty-status" -> TestHttpServer.json(exchange, 200,
+                        "{\"Response\":{\"SendStatusSet\":[]}}");
+                case "/http-400" -> TestHttpServer.json(exchange, 400, "{}");
+                default -> TestHttpServer.json(exchange, 503, "{}");
+            }
+        })) {
+            assertDoesNotThrow(() -> tencentSender(server.uri("/ok")).send(message()));
+
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/biz-reject")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/status-internal")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-error")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/top-internal")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/empty-status")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/http-400")).send(message())).outcome());
+            assertEquals(SmsDeliveryException.Outcome.UNKNOWN,
+                    assertThrows(SmsDeliveryException.class, () -> tencentSender(server.uri("/http-503")).send(message())).outcome());
+        }
+    }
+
+    @Test
+    void smsSendersCreatesTencentAndBlocksSecretFromRealmAttributes() {
+        Map<String, String> realm = Map.of(
+                "cn_sms_provider", "tencent",
+                "cn_sms_secret_id", "AKID123",
+                "cn_sms_tencent_secret_key", "leaked-in-realm",
+                "cn_sms_secret_key", "leaked-in-realm-2",
+                "cn_sms_sdk_app_id", "1400006666",
+                "cn_sms_sign_name", "校园通知",
+                "cn_sms_template_id", "449739");
+        // Realm attributes MUST NOT supply Tencent secretKey
+        var noEnv = new CnSettings("sms", Map.of(), realm::get, k -> null);
+        assertThrows(IllegalArgumentException.class, () -> SmsSenders.create(noEnv));
+
+        // Env variable supplies Tencent secretKey cleanly
+        var withEnv = new CnSettings("sms", Map.of(), realm::get,
+                k -> "KC_CN_SMS_TENCENT_SECRET_KEY".equals(k) ? "env-secret-key" : null);
+        assertInstanceOf(TencentSmsSender.class, SmsSenders.create(withEnv));
+
+        // Endpoint with query must be rejected
+        assertThrows(HttpTransport.InvalidEndpointException.class,
+                () -> new TencentSmsSender(URI.create("https://sms.tencentcloudapi.com/?a=1"),
+                        "ap-guangzhou", "id", "sec", "1400006666", "sig", "tpl"));
+    }
+
+    @Test
+    void syncSmsDispatcherBoundsConcurrencyAndFailsFastWithNotSent() throws Exception {
+        assertEquals(32, SyncSmsDispatcher.resolveMaxConcurrency(null, null));
+        assertEquals(4, SyncSmsDispatcher.resolveMaxConcurrency("1", null));
+        assertEquals(256, SyncSmsDispatcher.resolveMaxConcurrency("999", null));
+        assertEquals(16, SyncSmsDispatcher.resolveMaxConcurrency(null, "16"));
+        assertEquals(32, SyncSmsDispatcher.resolveMaxConcurrency("not-a-number", null));
+
+        var dispatcher = new SyncSmsDispatcher(2, 60);
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        SmsSender blockingSender = msg -> {
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("timeout");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var f1 = pool.submit(() -> { dispatcher.dispatch(blockingSender, message()); return null; });
+            var f2 = pool.submit(() -> { dispatcher.dispatch(blockingSender, message()); return null; });
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+
+            var saturated = assertThrows(SmsDeliveryException.class,
+                    () -> dispatcher.dispatch(msg -> {}, message()));
+            assertEquals(SmsDeliveryException.Outcome.NOT_SENT, saturated.outcome());
+
+            release.countDown();
+            f1.get(2, TimeUnit.SECONDS);
+            f2.get(2, TimeUnit.SECONDS);
+
+            // Capacity is immediately restored after in-flight sends complete
+            assertDoesNotThrow(() -> dispatcher.dispatch(msg -> {}, message()));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private static TencentSmsSender tencentSender(URI uri) {
+        return new TencentSmsSender(uri, TencentSmsSender.DEFAULT_REGION, "AKIDtest", "SecretKeyTest",
+                "1400006666", "校园通知", "449739");
     }
 
     private static SmsSender.Message message() {
