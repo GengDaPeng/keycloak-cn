@@ -371,72 +371,73 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             return failure(503, "unavailable");
         }
 
-        // Replace PG advisory lock across 12s HTTP with a single versioned Infinispan CAS boundary + short lease.
+        // Single-key versioned CAS state machine on proofKey (embeds active lease, probes, boundNewPhone, activeOtp, and USED tombstone).
         String proofKey = caller.proofKey(proofToken);
-        String inflightKey = proofKey + ":inflight";
         int cooldownSeconds = quota.cooldownSeconds();
         var quotaStore = PhoneOtp.quotaStore(session);
-        var inflightOwner = Map.of("owner", Crypto.randomHex(8));
-        if (!quotaStore.putIfAbsent(inflightKey, inflightOwner, 30)) {
-            return failure(409, "proof_busy");
+        long now = quotaStore.clock().instant().getEpochSecond();
+        var proof = loadProof(quotaStore, proofKey, caller, subject, channel, loginRef, opId);
+        if (proof == null) return failure(403, "proof_invalid");
+        if (newPhone.equals(proof.get("oldPhone"))) return failure(400, "phone_unchanged");
+        String bound = proof.getOrDefault("boundNewPhone", "");
+        if (!bound.isEmpty() && !bound.equals(newPhone)) return failure(409, "phone_mismatch");
+        if (!phoneAttr.equals(proof.get("attribute"))) return failure(409, "phone_state_changed");
+
+        long proofExpiresAt = Long.parseLong(proof.get("expiresAt"));
+        long remainingProof = proofExpiresAt - now;
+        if (remainingProof <= 0) return failure(403, "proof_invalid");
+        if (hasActiveLease(proof, now)) return failure(409, "proof_busy");
+
+        var otp = PhoneOtp.forSession(session);
+        String probeRateHash = Crypto.sha256(realmId + "\n" + subject);
+        var minDecision = otp.reserveRate("cn:phone-change:probe-rate:m:" + probeRateHash, "phone_probe", probePerMinute, 60);
+        if (minDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
         }
+        if (minDecision instanceof PhoneOtp.QuotaResult.Contended) {
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
+        }
+        var minReservation = ((PhoneOtp.QuotaResult.Admitted) minDecision).reservation();
+        var hourDecision = otp.reserveRate("cn:phone-change:probe-rate:h:" + probeRateHash, "phone_probe", probePerHour, 3600);
+        if (hourDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
+            PhoneOtp.releaseWithRetry(session, minReservation);
+            return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
+                    "retryAfterSeconds", denied.retryAfterSeconds()));
+        }
+        if (hourDecision instanceof PhoneOtp.QuotaResult.Contended) {
+            PhoneOtp.releaseWithRetry(session, minReservation);
+            return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
+        }
+
+        // Atomically claim the embedded 30s lease and record distinct target phone probes in ONE proof CAS.
+        // Because lease acquisition and version bump are a single CAS on proofKey, a paused caller holding a stale
+        // snapshot can never overwrite a newer owner's proof or mark it USED.
+        String leaseOwner = Crypto.randomHex(8);
+        long leaseUntil = quotaStore.clock().instant().getEpochSecond() + 30L;
+        String phoneHash = Crypto.sha256(newPhone).substring(0, 16);
+        var probed = parseProbedHashes(proof.get("probedHashes"));
+        int probeCount = parseNonNegativeInt(proof.get("probeCount"), probed.size());
+        if (!probed.contains(phoneHash) && probeCount >= maxProbes) {
+            invalidateProof(quotaStore, proofKey, proof, remainingProof);
+            return isProofUsed(quotaStore, proofKey) ? failure(403, "proof_invalid") : failure(409, "proof_busy");
+        }
+        var claimedProof = nextVersion(proof);
+        claimedProof.put("sendLeaseOwner", leaseOwner);
+        claimedProof.put("sendLeaseUntil", Long.toString(leaseUntil));
+        if (!probed.contains(phoneHash)) {
+            probed.add(phoneHash);
+            probeCount++;
+            claimedProof.put("probeCount", Integer.toString(probeCount));
+            claimedProof.put("probedHashes", String.join(",", probed));
+        }
+        if (!quotaStore.replace(proofKey, proof, claimedProof, remainingProof)) {
+            return isProofUsed(quotaStore, proofKey)
+                    ? failure(403, "proof_invalid") : failure(409, "proof_busy");
+        }
+        proof = claimedProof;
+
         try {
-            var proof = loadProof(quotaStore, proofKey, caller, subject, channel, loginRef, opId);
-            if (proof == null) return failure(403, "proof_invalid");
-            if (newPhone.equals(proof.get("oldPhone"))) return failure(400, "phone_unchanged");
-            String bound = proof.getOrDefault("boundNewPhone", "");
-            if (!bound.isEmpty() && !bound.equals(newPhone)) return failure(409, "phone_mismatch");
-            if (!phoneAttr.equals(proof.get("attribute"))) return failure(409, "phone_state_changed");
-
-            long proofExpiresAt = Long.parseLong(proof.get("expiresAt"));
-            long remainingProof = proofExpiresAt - Instant.now().getEpochSecond();
-            if (remainingProof <= 0) return failure(403, "proof_invalid");
-
-            var otp = PhoneOtp.forSession(session);
-            String probeRateHash = Crypto.sha256(realmId + "\n" + subject);
-            var minDecision = otp.reserveRate("cn:phone-change:probe-rate:m:" + probeRateHash, "phone_probe", probePerMinute, 60);
-            if (minDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
-                return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
-                        "retryAfterSeconds", denied.retryAfterSeconds()));
-            }
-            if (minDecision instanceof PhoneOtp.QuotaResult.Contended) {
-                return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
-            }
-            var minReservation = ((PhoneOtp.QuotaResult.Admitted) minDecision).reservation();
-            var hourDecision = otp.reserveRate("cn:phone-change:probe-rate:h:" + probeRateHash, "phone_probe", probePerHour, 3600);
-            if (hourDecision instanceof PhoneOtp.QuotaResult.Denied denied) {
-                PhoneOtp.releaseWithRetry(session, minReservation);
-                return response(429, Map.of("error", "rate_limited", "limitScope", denied.limitScope(),
-                        "retryAfterSeconds", denied.retryAfterSeconds()));
-            }
-            if (hourDecision instanceof PhoneOtp.QuotaResult.Contended) {
-                PhoneOtp.releaseWithRetry(session, minReservation);
-                return response(503, Map.of("error", "unavailable", "deliveryStatus", "NOT_SENT"));
-            }
-
-            // Atomically claim sendLeaseOwner (and record distinct target phone probe BEFORE DB occupancy check)
-            // on the single versioned proof entry so lease takeover invalidates any stalled sender's CAS immediately.
-            String phoneHash = Crypto.sha256(newPhone).substring(0, 16);
-            var probed = parseProbedHashes(proof.get("probedHashes"));
-            int probeCount = parseNonNegativeInt(proof.get("probeCount"), probed.size());
-            var claimedProof = nextVersion(proof);
-            claimedProof.put("sendLeaseOwner", inflightOwner.get("owner"));
-            if (!probed.contains(phoneHash)) {
-                if (probeCount >= maxProbes) {
-                    invalidateProof(quotaStore, proofKey, proof, remainingProof);
-                    return failure(403, "proof_invalid");
-                }
-                probed.add(phoneHash);
-                probeCount++;
-                claimedProof.put("probeCount", Integer.toString(probeCount));
-                claimedProof.put("probedHashes", String.join(",", probed));
-            }
-            if (!quotaStore.replace(proofKey, proof, claimedProof, remainingProof)) {
-                return isProofUsed(quotaStore, proofKey)
-                        ? failure(403, "proof_invalid") : failure(409, "proof_busy");
-            }
-            proof = claimedProof;
-
             // Perform all pre-send DB reads in a short read-only transaction to release JDBC connections before HTTP I/O.
             String expectedOldPhone = proof.get("oldPhone");
             String expectedOldRev = proof.get("oldRev");
@@ -459,9 +460,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             if ("phone_state_changed".equals(dbFailure)) return failure(409, "phone_state_changed");
             if ("target_phone_unavailable".equals(dbFailure)) {
                 if (probeCount >= maxProbes) {
-                    long ttlLeft = Math.max(1, proofExpiresAt - Instant.now().getEpochSecond());
+                    long ttlLeft = Math.max(1, proofExpiresAt - quotaStore.clock().instant().getEpochSecond());
                     invalidateProof(quotaStore, proofKey, proof, ttlLeft);
-                    return failure(403, "proof_invalid");
+                    return isProofUsed(quotaStore, proofKey) ? failure(403, "proof_invalid") : failure(409, "proof_busy");
                 }
                 return failure(409, "phone_unavailable");
             }
@@ -476,15 +477,16 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             }
             var reservation = ((PhoneOtp.QuotaResult.Admitted) decision).reservation();
 
-            // Verify lease ownership and commit boundNewPhone via versioned CAS BEFORE SMS dispatch so UNKNOWN retains binding.
-            if (!ownsLease(quotaStore, inflightKey, inflightOwner) || isProofUsed(quotaStore, proofKey)) {
+            // Verify lease is still unexpired and commit boundNewPhone via versioned CAS BEFORE SMS dispatch so UNKNOWN retains binding.
+            long bindNow = quotaStore.clock().instant().getEpochSecond();
+            if (bindNow >= leaseUntil || isProofUsed(quotaStore, proofKey)) {
                 PhoneOtp.releaseWithRetry(session, reservation);
                 return isProofUsed(quotaStore, proofKey)
                         ? failure(403, "proof_invalid") : failure(409, "proof_busy");
             }
             boolean boundByThisCall = false;
             if (bound.isEmpty()) {
-                long bindTtl = proofExpiresAt - Instant.now().getEpochSecond();
+                long bindTtl = proofExpiresAt - bindNow;
                 if (bindTtl <= 0) {
                     PhoneOtp.releaseWithRetry(session, reservation);
                     return failure(403, "proof_invalid");
@@ -507,8 +509,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             // Release any outer request JDBC connection lazily acquired by bearer auth / UserProfile before blocking HTTP.
             PhoneNumberStore.releaseRequestTransaction(session);
 
-            // Final pre-dispatch lease & consumption check.
-            if (!ownsLease(quotaStore, inflightKey, inflightOwner) || isProofUsed(quotaStore, proofKey)) {
+            // Final pre-dispatch lease & version check.
+            long preNow = quotaStore.clock().instant().getEpochSecond();
+            if (preNow >= leaseUntil || !proof.equals(quotaStore.get(proofKey)) || isProofUsed(quotaStore, proofKey)) {
                 PhoneOtp.releaseWithRetry(session, reservation);
                 if (boundByThisCall) unbindIfStillExpected(quotaStore, proofKey, proof, proofExpiresAt);
                 return isProofUsed(quotaStore, proofKey)
@@ -532,31 +535,51 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                 return response(503, Map.of("error", "sms_not_sent", "deliveryStatus", "NOT_SENT"));
             }
 
-            // Atomically publish the active OTP inside the versioned proof entry in one CAS step so stale sends
-            // cannot overwrite newer OTPs and confirmNew cannot race between proof version and OTP payload.
-            long postTtl = proofExpiresAt - Instant.now().getEpochSecond();
-            if (postTtl <= 0 || !ownsLease(quotaStore, inflightKey, inflightOwner) || isProofUsed(quotaStore, proofKey)) {
+            // Atomically publish activeOtp and release sendLeaseOwner in ONE CAS on proofKey.
+            long postNow = quotaStore.clock().instant().getEpochSecond();
+            long postTtl = proofExpiresAt - postNow;
+            if (postTtl <= 0 || postNow >= leaseUntil || isProofUsed(quotaStore, proofKey)) {
                 return isProofUsed(quotaStore, proofKey) || postTtl <= 0
                         ? failure(403, "proof_invalid") : failure(409, "proof_busy");
             }
             var previousOtp = decodeActiveOtp(proof);
             var publishedProof = nextVersion(proof);
             attachActiveOtp(publishedProof, state);
+            clearLease(publishedProof);
             if (!quotaStore.replace(proofKey, proof, publishedProof, postTtl)) {
                 return isProofUsed(quotaStore, proofKey)
                         ? failure(403, "proof_invalid") : failure(409, "proof_busy");
             }
+            proof = publishedProof;
             if (previousOtp != null) {
                 otp.invalidateImmediate(quotaStore, previousOtp);
             }
             return response(200, Map.of("status", "SENT", "expiresIn", ttl, "cooldownSeconds", cooldownSeconds));
         } finally {
-            quotaStore.remove(inflightKey, inflightOwner);
+            releaseLeaseIfOwned(quotaStore, proofKey, proof, leaseOwner, proofExpiresAt);
         }
     }
 
-    private static boolean ownsLease(PhoneOtp.QuotaStore store, String inflightKey, Map<String, String> owner) {
-        return owner.equals(store.get(inflightKey));
+    private static boolean hasActiveLease(Map<String, String> proof, long now) {
+        String owner = proof.getOrDefault("sendLeaseOwner", "");
+        if (owner.isBlank()) return false;
+        long until = 0L;
+        try { until = Long.parseLong(proof.getOrDefault("sendLeaseUntil", "0")); } catch (NumberFormatException ignored) {}
+        return now < until;
+    }
+
+    private static void clearLease(Map<String, String> proof) {
+        proof.put("sendLeaseOwner", "");
+        proof.put("sendLeaseUntil", "0");
+    }
+
+    private static void releaseLeaseIfOwned(PhoneOtp.QuotaStore store, String proofKey,
+                                            Map<String, String> expectedProof, String leaseOwner, long proofExpiresAt) {
+        if (!leaseOwner.equals(expectedProof.get("sendLeaseOwner"))) return;
+        long ttl = Math.max(1L, proofExpiresAt - store.clock().instant().getEpochSecond());
+        var released = nextVersion(expectedProof);
+        clearLease(released);
+        store.replace(proofKey, expectedProof, released, ttl);
     }
 
     private static boolean isProofUsed(PhoneOtp.QuotaStore store, String proofKey) {
@@ -599,10 +622,11 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
     private static void unbindIfStillExpected(PhoneOtp.QuotaStore store, String proofKey,
                                               Map<String, String> expectedBoundProof, long proofExpiresAt) {
-        long restoreTtl = Math.max(1L, proofExpiresAt - Instant.now().getEpochSecond());
-        // Preserve probeCount and probedHashes while clearing boundNewPhone only if proof version has not changed.
+        long restoreTtl = Math.max(1L, proofExpiresAt - store.clock().instant().getEpochSecond());
+        // Preserve probeCount and probedHashes while clearing boundNewPhone and lease only if proof version has not changed.
         var unbound = nextVersion(expectedBoundProof);
         unbound.put("boundNewPhone", "");
+        clearLease(unbound);
         store.replace(proofKey, expectedBoundProof, unbound, restoreTtl);
     }
 
@@ -678,7 +702,9 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var activeOtp = decodeActiveOtp(proof);
         if (activeOtp == null) return failure(401, "code_expired");
         var otp = PhoneOtp.forSession(session);
-        var verifyResult = otp.verify(activeOtp, newPhone, input.code(), true);
+        // Verify code with consumeSuccess=false so brute-force failure counts are enforced while proof USED CAS
+        // remains the sole atomic consumption point (preventing CAS-contention retries from burning a still-valid OTP).
+        var verifyResult = otp.verify(activeOtp, newPhone, input.code(), false);
         switch (verifyResult) {
             case EXPIRED -> { return failure(401, "code_expired"); }
             case LOCKED -> { return failure(429, "code_limited"); }
@@ -687,14 +713,15 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         }
 
         // Atomically consume the proof only while the verified activeOtpId is still current.
-        // Retries if a concurrent resend merely claimed sendLeaseOwner without publishing a new OTP yet.
+        // Retries if a concurrent resend merely claimed/released sendLeaseOwner without publishing a new OTP yet.
         long proofExpiresAt = Long.parseLong(proof.get("expiresAt"));
         var candidate = proof;
         boolean consumed = false;
         for (int attempt = 0; attempt < 8; attempt++) {
-            long consumeTtl = Math.max(1L, proofExpiresAt - Instant.now().getEpochSecond());
+            long consumeTtl = Math.max(1L, proofExpiresAt - quotaStore.clock().instant().getEpochSecond());
             var consumedProof = nextVersion(candidate);
             consumedProof.put("status", "USED");
+            clearLease(consumedProof);
             if (quotaStore.replace(proofKey, candidate, consumedProof, consumeTtl)) {
                 consumed = true;
                 break;
@@ -706,6 +733,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
             candidate = latest;
         }
         if (!consumed) return failure(409, "proof_busy");
+        otp.invalidateImmediate(quotaStore, activeOtp);
 
         try {
             var target = user instanceof CachedUserModel cached ? cached.getDelegateForUpdate() : user;
@@ -959,7 +987,8 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     private String issueProof(Caller caller, String subject, String channel, String loginRef, String opId,
                               String oldPhone, String oldRev, String verificationMethod) {
         String proofToken = Crypto.randomHex(32);
-        long expiresAt = Instant.now().getEpochSecond() + caller.proofTtl();
+        var quotaStore = PhoneOtp.quotaStore(session);
+        long expiresAt = quotaStore.clock().instant().getEpochSecond() + caller.proofTtl();
         var data = new HashMap<String, String>();
         data.put("purpose", "PHONE_CHANGE");
         data.put("realmId", caller.realm().getId());
@@ -975,11 +1004,13 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         data.put("boundNewPhone", "");
         data.put("status", "ACTIVE");
         data.put("version", "1");
+        data.put("sendLeaseOwner", "");
+        data.put("sendLeaseUntil", "0");
         data.put("probeCount", "0");
         data.put("probedHashes", "");
         data.put("activeOtpId", "");
         data.put("expiresAt", Long.toString(expiresAt));
-        PhoneOtp.quotaStore(session).putIfAbsent(caller.proofKey(proofToken), data, caller.proofTtl());
+        quotaStore.putIfAbsent(caller.proofKey(proofToken), data, caller.proofTtl());
         return proofToken;
     }
 
@@ -990,7 +1021,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         if (data == null || "USED".equals(data.get("status"))) return null;
         long expiresAt;
         try { expiresAt = Long.parseLong(data.getOrDefault("expiresAt", "0")); } catch (NumberFormatException e) { return null; }
-        if (expiresAt <= Instant.now().getEpochSecond()) return null;
+        if (expiresAt <= store.clock().instant().getEpochSecond()) return null;
         if (!"PHONE_CHANGE".equals(data.get("purpose"))
                 || !Objects.equals(caller.realm().getId(), data.get("realmId"))
                 || !Objects.equals(caller.client().getClientId(), data.get("clientId"))
