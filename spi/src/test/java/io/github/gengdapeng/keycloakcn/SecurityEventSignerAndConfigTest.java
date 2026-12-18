@@ -156,6 +156,24 @@ class SecurityEventSignerAndConfigTest {
         assertThrows(IllegalStateException.class, openAncestorConfig::load);
         Files.setPosixFilePermissions(openAncestor, MODE_0700);
 
+        // RR-011 / D-1313: root-owned sticky directory OTHER than /tmp (e.g. /var/tmp) MUST be rejected!
+        Path varTmp = Path.of("/var/tmp");
+        if (Files.isDirectory(varTmp) && Files.isWritable(varTmp)) {
+            Path varTmpSec = Files.createTempDirectory(varTmp, "cn-sec-reject-");
+            try {
+                Files.setPosixFilePermissions(varTmpSec, MODE_0700);
+                Path varTmpTargets = varTmpSec.resolve("targets.json");
+                Files.writeString(varTmpTargets, initial, StandardCharsets.UTF_8);
+                Files.setPosixFilePermissions(varTmpTargets, MODE_0600);
+                var varTmpConfig = new SecurityEventConfig(
+                        Map.of(SecurityEventConfig.ENV_TARGETS_FILE, varTmpTargets.toString())::get);
+                assertThrows(IllegalStateException.class, varTmpConfig::load);
+            } finally {
+                Files.deleteIfExists(varTmpSec.resolve("targets.json"));
+                Files.deleteIfExists(varTmpSec);
+            }
+        }
+
         // 0600 regular file inside 0700 dir loads cleanly
         var snap = config.load();
         var realmCfg = snap.forRealmIdentity("jwxt-local", "id-1");
@@ -231,6 +249,17 @@ class SecurityEventSignerAndConfigTest {
         assertEquals("https://school-z.eduphic.cn/api/v1/auth/security-events",
                 config.load().forRealmIdentity("jwxt-local", null)
                         .targetById("org_0123456789abcdef01234567").endpointUrl());
+
+        // RR-022 / D-1313: exact 256 KiB (262144 bytes) targets.json MUST pass; 256 KiB + 1 byte MUST fail!
+        int targetPad = (int) SecurityEventConfig.MAX_CONFIG_BYTES - initial.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(targetPad > 0);
+        Files.writeString(file, initial + " ".repeat(targetPad), StandardCharsets.UTF_8);
+        assertEquals(SecurityEventConfig.MAX_CONFIG_BYTES, Files.size(file));
+        assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
+        Files.writeString(file, initial + " ".repeat(targetPad + 1), StandardCharsets.UTF_8);
+        assertEquals(SecurityEventConfig.MAX_CONFIG_BYTES + 1, Files.size(file));
+        assertThrows(IllegalStateException.class, config::load);
+        Files.writeString(file, initial, StandardCharsets.UTF_8);
 
         // RR-009: after warm-up, chmod 0644 or deleting manifest MUST fail closed (never return stale cached snapshot!)
         Files.setPosixFilePermissions(file, MODE_0644);
@@ -416,6 +445,17 @@ class SecurityEventSignerAndConfigTest {
         var t3 = signer.sign(input, Instant.ofEpochSecond(1_797_000_020L));
         assertEquals("kid-v3", t3.kid());
         verifyJws(t3.compactJws(), "EdDSA", kp3.getPublic());
+
+        // RR-022 / D-1313: exact 64 KiB (65536 bytes) signing-key.json MUST pass; 64 KiB + 1 byte MUST fail!
+        int keyPad = (int) SecurityEventSigner.MAX_KEY_BYTES - v3Json.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(keyPad > 0);
+        Files.writeString(keyFile, v3Json + " ".repeat(keyPad), StandardCharsets.UTF_8);
+        assertEquals(SecurityEventSigner.MAX_KEY_BYTES, Files.size(keyFile));
+        assertEquals("kid-v3", signer.sign(input, Instant.ofEpochSecond(1_797_000_030L)).kid());
+        Files.writeString(keyFile, v3Json + " ".repeat(keyPad + 1), StandardCharsets.UTF_8);
+        assertEquals(SecurityEventSigner.MAX_KEY_BYTES + 1, Files.size(keyFile));
+        assertThrows(IllegalStateException.class, () -> signer.sign(input, Instant.ofEpochSecond(1_797_000_040L)));
+        Files.writeString(keyFile, v3Json, StandardCharsets.UTF_8);
 
         // Algorithm mismatch must fail
         KeyPair rsa = generateKeyPair("RS256");

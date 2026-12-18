@@ -99,15 +99,19 @@ final class SecurityEventStore {
             RealmModel realm,
             SecurityEventConfig.RealmConfig config,
             String subject,
-            boolean currentUserEnabled) {
-        EntityManager em = entityManager(session);
-        String realmId = realm.getId();
-        // Acquire user_entity row lock FIRST (before cn:sec-state advisory lock) because Admin logout
-        // dirties user_entity.not_before before firing AdminEvent; enforces one canonical lock order
-        // (user_entity -> cn:sec-state) across UPDATE, logout, reset-password, and DELETE (RR-020).
-        CommittedEnabledState preTx = committedEnabledReader.lockAndRead(em, realmId, subject);
-        if (!preTx.userExists()) {
-            return null;
+            boolean currentUserEnabled,
+            boolean lockUserRow) {
+        if (lockUserRow) {
+            EntityManager em = entityManager(session);
+            String realmId = realm.getId();
+            // Admin logout dirties user_entity.not_before before firing AdminEvent, so lock user_entity
+            // BEFORE cn:sec-state. Admin reset-password passes lockUserRow=false because it holds credential
+            // locks and never dirties user_entity, keeping a strict acyclic DAG:
+            // user_entity -> credential / cn:sec-op -> cn:sec-state (RR-020 / RR-023 / D-1313).
+            CommittedEnabledState preTx = committedEnabledReader.lockAndRead(em, realmId, subject);
+            if (!preTx.userExists()) {
+                return null;
+            }
         }
         return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null, false);
     }

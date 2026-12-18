@@ -341,6 +341,7 @@ SQL
 )
 [[ "${hist_after%%,*}" == "1" && "${hist_after#*,}" != "$hist_before" ]]
 node "$runner/browser.mjs" --verify-rr020-3way | tee -a "$artifacts/browser.log"
+node "$runner/browser.mjs" --verify-rr023-reset-delete | tee -a "$artifacts/browser.log"
 
 # Verify transactional rollback on outbox failure emits zero state/outbox/delivery rows and keeps user enabled.
 docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
@@ -376,6 +377,7 @@ badcfg_state=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
 [[ "$deadlocks" == 0 ]]
+! docker logs "$db" 2>&1 | grep -qi 'deadlock detected'
 shared_owners=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT count(DISTINCT a.user_id) FROM user_attribute a JOIN user_entity u ON u.id=a.user_id JOIN realm r ON r.id=u.realm_id WHERE r.name='cn-example' AND a.name='phone_number' AND a.value='13900001300'")
 [[ "$shared_owners" == 1 ]]
 docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_revision"' >/dev/null

@@ -40,7 +40,7 @@ final class SecurityEventSigner {
     static final int TOKEN_TTL_SECONDS = 300;
     private static final Set<String> ALLOWED_ALGS = Set.of("EdDSA", "RS256", "ES256", "PS256");
     private static final Set<String> KEY_FILE_KEYS = Set.of("version", "kid", "alg", "privateKeyPem");
-    private static final long MAX_KEY_BYTES = 64L * 1024L;
+    static final long MAX_KEY_BYTES = 64L * 1024L;
     private static final Base64.Encoder B64URL = Base64.getUrlEncoder().withoutPadding();
     private static final ECParameterSpec P256_PARAMS = loadP256Params();
     private static final Logger LOG = Logger.getLogger(SecurityEventSigner.class);

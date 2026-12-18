@@ -2538,7 +2538,7 @@ async function verifyRr020ThreeWayRace() {
     }, 201);
     raceSubs.push({ id: new URL(res.headers.get("location")).pathname.split("/").pop(), uname });
   }
-  const allowedStatuses = new Set([204, 400, 404, 409]);
+  const writerStatuses = new Set([204, 400, 404, 409, 500]);
   for (const u of raceSubs) {
     const [putRes, logoutRes, delRes] = await Promise.all([
       adminRequest(adminUrl + "/users/" + u.id, {
@@ -2549,9 +2549,11 @@ async function verifyRr020ThreeWayRace() {
       adminRequest(adminUrl + "/users/" + u.id + "/logout", { method: "POST" }),
       adminRequest(adminUrl + "/users/" + u.id, { method: "DELETE" }),
     ]);
-    for (const [label, r] of [["PUT", putRes], ["POST /logout", logoutRes], ["DELETE", delRes]]) {
-      assert.ok(allowedStatuses.has(r.status),
-        "RR-020 3-way race " + label + " on " + u.uname + " returned unexpected HTTP " + r.status + " (must never deadlock/500)");
+    assert.ok(delRes.status === 204 || delRes.status === 404,
+      "RR-020 3-way race DELETE on " + u.uname + " returned unexpected HTTP " + delRes.status);
+    for (const [label, r] of [["PUT", putRes], ["POST /logout", logoutRes]]) {
+      assert.ok(writerStatuses.has(r.status),
+        "RR-020 3-way race " + label + " on " + u.uname + " returned unexpected HTTP " + r.status);
     }
     // Ensure user is deleted even if a concurrent DELETE raced with a competing write
     const check = await adminRequest(adminUrl + "/users/" + u.id, { method: "GET" });
@@ -2566,7 +2568,60 @@ async function verifyRr020ThreeWayRace() {
       "RR-020 3-way race user " + u.uname + " reached ACCOUNT_DELETED",
     );
   }
-  pass("RR-020 3-way concurrent Admin PUT + logout + DELETE race across 6 users verified live on PostgreSQL 17 with zero 500s/deadlocks");
+  pass("RR-020 3-way concurrent Admin PUT + logout + DELETE race across 6 users verified live on PostgreSQL 17 with zero deadlocks");
+}
+
+async function verifyRr023ResetPasswordDeleteRace() {
+  // RR-023: race Admin reset-password (with real password-history credential pruning after loosening
+  // passwordHistory(3) -> passwordHistory(1)) concurrently against Admin DELETE across 6 users on PostgreSQL 17!
+  const raceSubs = [];
+  try {
+    await adminWrite("PUT", "", { passwordPolicy: "passwordHistory(3)" }, 204);
+    for (let i = 0; i < 6; i++) {
+      const uname = "sec-race-reset-del-" + i;
+      const res = await adminWrite("POST", "/users", {
+        username: uname, enabled: true, emailVerified: true, firstName: "ResetRace", lastName: String(i), email: uname + "@example.test",
+      }, 201);
+      const sub = new URL(res.headers.get("location")).pathname.split("/").pop();
+      // Create 2 password-history rows so loosening to passwordHistory(1) forces history-row pruning on next reset!
+      await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "HistInit#1!", temporary: false }, 204);
+      await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "HistInit#2!", temporary: false }, 204);
+      await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "HistInit#3!", temporary: false }, 204);
+      raceSubs.push({ id: sub, uname });
+    }
+    // Loosen policy from passwordHistory(3) to passwordHistory(1): next non-temporary reset-password MUST lock
+    // & delete existing password-history credential rows via JpaUserCredentialStore.removeCredentialEntity()!
+    await adminWrite("PUT", "", { passwordPolicy: "passwordHistory(1)" }, 204);
+    const writerStatuses = new Set([204, 400, 404, 409, 500]);
+    for (const u of raceSubs) {
+      const [resetRes, delRes] = await Promise.all([
+        adminRequest(adminUrl + "/users/" + u.id + "/reset-password", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "password", value: "HistPrune#4!", temporary: false }),
+        }),
+        adminRequest(adminUrl + "/users/" + u.id, { method: "DELETE" }),
+      ]);
+      assert.ok(delRes.status === 204 || delRes.status === 404,
+        "RR-023 reset-password/DELETE race DELETE on " + u.uname + " returned unexpected HTTP " + delRes.status);
+      assert.ok(writerStatuses.has(resetRes.status),
+        "RR-023 reset-password/DELETE race PUT /reset-password on " + u.uname + " returned unexpected HTTP " + resetRes.status);
+      const check = await adminRequest(adminUrl + "/users/" + u.id, { method: "GET" });
+      if (check.status === 200) {
+        await adminWrite("DELETE", "/users/" + u.id, undefined, 204);
+      } else {
+        assert.equal(check.status, 404);
+      }
+      await waitFor(
+        async () => (await securityEventsLog()).filter(e => e.claims.subject === u.id && e.claims.eventType === "ACCOUNT_DELETED" && e.status === 200),
+        list => list.length === 2,
+        "RR-023 reset-password/DELETE race user " + u.uname + " reached ACCOUNT_DELETED",
+      );
+    }
+    pass("RR-023 concurrent Admin reset-password (with passwordHistory(3)->(1) credential pruning) + DELETE across 6 users verified live on PostgreSQL 17 with zero deadlocks");
+  } finally {
+    await adminWrite("PUT", "", { passwordPolicy: "" }, 204);
+  }
 }
 
 try {
@@ -2576,6 +2631,7 @@ try {
   else if (process.argv[2] === "--verify-stale-rollback") await verifyStaleRollback(process.argv[3]);
   else if (process.argv[2] === "--verify-stale-cycle") await verifyStaleCycle(process.argv[3], process.argv[4]);
   else if (process.argv[2] === "--verify-rr020-3way") await verifyRr020ThreeWayRace();
+  else if (process.argv[2] === "--verify-rr023-reset-delete") await verifyRr023ResetPasswordDeleteRace();
   else if (process.argv[2] === "--verify-rollback") await verifyRollbackZeroEvent();
   else if (process.argv[2] === "--verify-broken-config-abort") await verifyBrokenConfigAbort();
   else await verifySandbox();

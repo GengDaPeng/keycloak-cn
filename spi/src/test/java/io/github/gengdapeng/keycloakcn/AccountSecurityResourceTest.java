@@ -1175,7 +1175,7 @@ class AccountSecurityResourceTest {
                     SUBJECT, "APP", LOGIN_REF, "op_rev_noevt_1", null, null)), 200);
             body(() -> api.revokeAllSessions(new AccountSecurityResource.RevokeSessionsInput(
                     SUBJECT, "APP", LOGIN_REF, "op_rev_noevt_2", null, null)), 200);
-            verify(mockStore, never()).recordSessionsRevoked(any(), any(), any(), any(), anyBoolean());
+            verify(mockStore, never()).recordSessionsRevoked(any(), any(), any(), any(), anyBoolean(), anyBoolean());
             verify(mockStore, never()).recordAccountStatusFlip(any(), any(), any(), any(), anyBoolean());
             verify(mockStore, never()).recordAccountDeleted(any(), any(), any(), any());
         } finally {

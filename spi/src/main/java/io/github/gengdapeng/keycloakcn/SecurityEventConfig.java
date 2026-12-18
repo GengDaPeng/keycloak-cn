@@ -46,7 +46,7 @@ final class SecurityEventConfig {
 
     static final String PLATFORM_TARGET_ID = "PLATFORM";
     static final long DEFAULT_POLL_INTERVAL_MS = 5_000L;
-    private static final long MAX_CONFIG_BYTES = 256L * 1024L;
+    static final long MAX_CONFIG_BYTES = 256L * 1024L;
     private static final int MAX_ROTATION_RETRIES = 3;
     private static final Pattern SCHOOL_TARGET_ID = Pattern.compile("^org_[a-f0-9]{24}$");
     private static final Set<String> ROOT_KEYS = Set.of("version", "realms");
@@ -288,9 +288,11 @@ final class SecurityEventConfig {
             return;
         }
         // Strictly reject ALL group-writable and world-writable ancestors (no g+w exception that could
-        // mask Linux POSIX ACL entries — D-1313 / RR-011). Only allow root-owned sticky-bit directories
-        // (e.g. /tmp 1777 in tests) where the kernel forbids non-owners from renaming/unlinking entries.
-        if (!"root".equals(attrs.owner().getName()) || !isSameInodeStickyDir(dirPath, attrs.fileKey())) {
+        // mask Linux POSIX ACL entries — D-1313 / RR-011). Only exempt exact root-owned sticky /tmp
+        // for test fixtures (explicitly rejecting /var/tmp and any other sticky directory).
+        if (!Path.of("/tmp").equals(dirPath)
+                || !"root".equals(attrs.owner().getName())
+                || !isSameInodeStickyDir(dirPath, attrs.fileKey())) {
             throw new IllegalArgumentException("Protected configuration ancestor directory must not be group/world writable");
         }
     }

@@ -961,16 +961,32 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals("user_entity_for_update", lockOrder.getFirst());
 
         lockOrder.clear();
-        var revoked = orderedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-1", false);
-        assertNotNull(revoked);
+        var logoutRevoked = orderedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-1", false, true);
+        assertNotNull(logoutRevoked);
         assertEquals("user_entity_for_update", lockOrder.getFirst(),
-                "Admin logout / reset-password must lock user_entity BEFORE cn:sec-state advisory lock (RR-020)");
+                "Admin logout must lock user_entity BEFORE cn:sec-state advisory lock (RR-020)");
 
-        // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, both flip and sessionsRevoked return null cleanly
+        // RR-023: Admin reset-password (lockUserRow=false) must NOT lock user_entity after credential locks!
+        lockOrder.clear();
+        var resetRevoked = orderedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-1", false, false);
+        assertNotNull(resetRevoked);
+        assertFalse(lockOrder.contains("user_entity_for_update"),
+                "Admin reset-password must NOT reverse-lock user_entity after credential locks (RR-023)");
+
+        // Verify listener passes lockUserRow=true for logout and lockUserRow=false for reset-password
+        var orderedListener = new SecurityEventListenerProvider(session, config, orderedStore);
+        lockOrder.clear();
+        orderedListener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/logout", null), false);
+        assertEquals("user_entity_for_update", lockOrder.getFirst());
+        lockOrder.clear();
+        orderedListener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/reset-password", null), false);
+        assertFalse(lockOrder.contains("user_entity_for_update"));
+
+        // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, flip and logout return null cleanly
         var deletedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet,
                 (e, rId, sub) -> new SecurityEventStore.CommittedEnabledState(false, null));
         assertNull(deletedStore.recordAccountStatusFlip(session, realm, config.forRealm(realm), "user-gone", false));
-        assertNull(deletedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-gone", true));
+        assertNull(deletedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-gone", true, true));
     }
 
     @Test

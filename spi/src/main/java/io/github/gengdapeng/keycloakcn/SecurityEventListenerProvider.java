@@ -101,7 +101,10 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
             if (isEnabledFlipCandidate) {
                 handleAdminUserUpdate(realm, realmCfg, userId, adminEvent.getDetails());
             } else {
-                handleAdminUserSessionsRevoked(realm, realmCfg, userId);
+                // Only Admin logout dirties user_entity.not_before and must lock user_entity first;
+                // Admin reset-password modifies credential rows only and must NOT reverse-lock user_entity (RR-023).
+                boolean lockUserRow = "logout".equals(segments[2]);
+                handleAdminUserSessionsRevoked(realm, realmCfg, userId, lockUserRow);
             }
         } catch (RuntimeException e) {
             abortActiveTransaction(session, "Security event capture failed for " + path, e);
@@ -128,10 +131,10 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
     }
 
     private void handleAdminUserSessionsRevoked(
-            RealmModel realm, SecurityEventConfig.RealmConfig realmCfg, String userId) {
+            RealmModel realm, SecurityEventConfig.RealmConfig realmCfg, String userId, boolean lockUserRow) {
         UserModel user = session.users().getUserById(realm, userId);
         if (user == null || user.isServiceAccount()) return;
-        store.recordSessionsRevoked(session, realm, realmCfg, userId, user.isEnabled());
+        store.recordSessionsRevoked(session, realm, realmCfg, userId, user.isEnabled(), lockUserRow);
     }
 
     static void handleUserRemoved(
