@@ -99,21 +99,23 @@ final class SecurityEventDispatcher implements AutoCloseable {
         return true;
     }
 
+    static final String CLAIM_SQL = """
+            SELECT delivery_id FROM {h-schema}cn_security_event_delivery
+            WHERE status IN ('PENDING', 'RETRYING', 'DEGRADED_RETRYING', 'AUTH_BLOCKED')
+              AND next_attempt_at <= :nowMs
+              AND (locked_until IS NULL OR locked_until <= :nowMs)
+            ORDER BY next_attempt_at ASC, created_at ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+            """;
+
     private ClaimedDelivery claimNext() {
         ClaimedDelivery[] box = new ClaimedDelivery[1];
         KeycloakModelUtils.runJobInTransaction(sessionFactory, session -> {
             var em = session.getProvider(JpaConnectionProvider.class).getEntityManager();
             long nowMs = clock.millis();
             @SuppressWarnings("unchecked")
-            List<String> ids = em.createNativeQuery("""
-                    SELECT delivery_id FROM cn_security_event_delivery
-                    WHERE status IN ('PENDING', 'RETRYING', 'DEGRADED_RETRYING', 'AUTH_BLOCKED')
-                      AND next_attempt_at <= :nowMs
-                      AND (locked_until IS NULL OR locked_until <= :nowMs)
-                    ORDER BY next_attempt_at ASC, created_at ASC
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT 1
-                    """)
+            List<String> ids = em.createNativeQuery(CLAIM_SQL)
                     .setParameter("nowMs", nowMs)
                     .getResultList();
             if (ids.isEmpty()) return;
@@ -149,8 +151,15 @@ final class SecurityEventDispatcher implements AutoCloseable {
             return new DeliveryOutcome(OutcomeKind.QUARANTINED, null, "target_not_configured", null);
         }
 
-        String token = SecurityEventSigner.sign(signingKey, realmConfig.issuer(), target.audienceOrigin(),
-                target.targetId(), claimed.outbox(), clock.instant().getEpochSecond());
+        String token;
+        try {
+            token = SecurityEventSigner.sign(signingKey, realmConfig.issuer(), target.audienceOrigin(),
+                    target.targetId(), claimed.outbox(), clock.instant().getEpochSecond());
+        } catch (RuntimeException e) {
+            LOG.errorf(e, "cn_security_event_delivery_signing_failed deliveryId=%s targetId=%s",
+                    claimed.deliveryId(), claimed.targetId());
+            return new DeliveryOutcome(OutcomeKind.RETRYING, null, "signing_error", null);
+        }
         try {
             var res = transport.post(target.endpointUrl(), token, config.allowInsecureHttp());
             return classify(res.status(), res.body(), claimed.outbox().getEventId());

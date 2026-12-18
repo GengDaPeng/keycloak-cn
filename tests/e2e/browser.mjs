@@ -2319,6 +2319,41 @@ async function verifySecurityEvents() {
     v => v.status === "DELIVERED" && Boolean(v.receiverAuditRef), "replayed school-a DELIVERED");
   assert.equal((await sec("security-events/deliveries/" + schoolADlvId + "/replay", {}, 409)).error, "already_delivered");
 
+  // 6b. RR-003: Native permanent brute-force lockout produces zero events; subsequent Admin re-enable emits ACCOUNT_ENABLED with preserved revocation boundary
+  const realmBeforeLock = await adminGet();
+  try {
+    await adminWrite("PUT", "", { bruteForceProtected: true, permanentLockout: true, failureFactor: 2 }, 204);
+    const beforeLockCount = (await seceventLog()).filter(e => e.claims.subject === quarantineUser.id).length;
+    for (let i = 0; i < 2; i++) {
+      await fetch(oidc + "/token", {
+        method: "POST",
+        body: new URLSearchParams({ client_id: "app-bff", client_secret: bffSecret, grant_type: "password", username: "secevt-quarantine", password: "wrong-password" }),
+      });
+    }
+    await waitFor(() => adminGet("/users/" + quarantineUser.id), u => u.enabled === false, "permanent brute-force lockout");
+    await new Promise(r => setTimeout(r, 700));
+    assert.equal((await seceventLog()).filter(e => e.claims.subject === quarantineUser.id).length, beforeLockCount,
+      "Native permanent lockout must emit zero security events");
+    await adminWrite("PUT", "/users/" + quarantineUser.id, { enabled: true }, 204);
+    const afterReenable = await waitDeliveries(quarantineUser.id, "ACCOUNT_ENABLED", 2);
+    const reenableEntries = afterReenable.filter(e => e.claims.subject === quarantineUser.id && e.claims.eventType === "ACCOUNT_ENABLED");
+    assert.equal(reenableEntries.length, 2);
+    for (const e of reenableEntries) {
+      const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
+        e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
+      assert.equal(c.accountStatus, "ENABLED");
+      assert.equal(c.stateVersion, "2");
+      assert.equal(c.revocationVersion, "1");
+      assert.equal(c.revokedThrough, qRes.revokedThrough);
+    }
+  } finally {
+    await adminWrite("PUT", "", {
+      bruteForceProtected: realmBeforeLock.bruteForceProtected,
+      permanentLockout: realmBeforeLock.permanentLockout,
+      failureFactor: realmBeforeLock.failureFactor,
+    }, 204);
+  }
+
   // 7. Queue offline >300s test: school-a returns 503 while platform succeeds
   await seceventMode("school-a", 503);
   await adminWrite("PUT", "/users/" + offlineUser.id, { enabled: false }, 204);

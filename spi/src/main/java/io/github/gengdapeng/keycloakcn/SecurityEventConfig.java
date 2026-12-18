@@ -8,12 +8,15 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.interfaces.ECPrivateKey;
 import java.security.interfaces.EdECPrivateKey;
 import java.security.interfaces.RSAPrivateKey;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
 import java.security.spec.NamedParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
@@ -280,7 +283,7 @@ final class SecurityEventConfig {
                 }
                 case "ES256" -> {
                     PrivateKey key = KeyFactory.getInstance("EC").generatePrivate(spec);
-                    if (!(key instanceof ECPrivateKey ec) || ec.getParams().getCurve().getField().getFieldSize() != 256) {
+                    if (!(key instanceof ECPrivateKey ec) || !isP256(ec.getParams())) {
                         throw new IllegalStateException("ES256 requires a P-256 EC private key");
                     }
                     yield key;
@@ -290,6 +293,16 @@ final class SecurityEventConfig {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Private key does not match algorithm " + alg, e);
         }
+    }
+
+    private static boolean isP256(ECParameterSpec params) throws GeneralSecurityException {
+        AlgorithmParameters algParams = AlgorithmParameters.getInstance("EC");
+        algParams.init(new ECGenParameterSpec("secp256r1"));
+        ECParameterSpec p256 = algParams.getParameterSpec(ECParameterSpec.class);
+        return params.getCurve().equals(p256.getCurve())
+                && params.getGenerator().equals(p256.getGenerator())
+                && params.getOrder().equals(p256.getOrder())
+                && params.getCofactor() == p256.getCofactor();
     }
 
     private static void requireOnlyFields(JsonNode obj, Set<String> allowed) {

@@ -9,16 +9,24 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import jakarta.persistence.TypedQuery;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.spec.ECFieldFp;
 import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.ECPrivateKeySpec;
+import java.security.spec.EllipticCurve;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
@@ -194,6 +202,22 @@ class SecurityEventsTest {
         var first = allowHttp.loadTargets();
         Files.setLastModifiedTime(httpTargets, FileTime.from(Instant.now().plusSeconds(10)));
         assertNotSame(first, allowHttp.loadTargets());
+
+        // RR-002: ES256 rejects non-P-256 256-bit EC curves (e.g., secp256k1) at config load time
+        var secp256k1 = new ECParameterSpec(
+                new EllipticCurve(new ECFieldFp(new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)),
+                        BigInteger.ZERO, BigInteger.valueOf(7)),
+                new ECPoint(new BigInteger("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16),
+                        new BigInteger("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16)),
+                new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16), 1);
+        PrivateKey k1Key = KeyFactory.getInstance("EC").generatePrivate(new ECPrivateKeySpec(BigInteger.valueOf(7), secp256k1));
+        String k1Pem = "-----BEGIN PRIVATE KEY-----\n" + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                .encodeToString(k1Key.getEncoded()) + "\n-----END PRIVATE KEY-----\n";
+        Path k1File = writeSecretFile("key-secp256k1.json",
+                JsonSerialization.writeValueAsString(Map.of("version", 1, "kid", "bad-ec", "alg", "ES256", "privateKeyPem", k1Pem)),
+                "rw-------");
+        var k1Cfg = new SecurityEventConfig(k -> SecurityEventConfig.SIGNING_KEY_FILE_ENV.equals(k) ? k1File.toString() : null);
+        assertThrows(IllegalStateException.class, k1Cfg::loadSigningKey);
     }
 
     @Test
@@ -369,9 +393,6 @@ class SecurityEventsTest {
         cb1.commit();
         assertEquals(1, wakeCount.get());
 
-        // Duplicate disable is no-op
-        assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_DISABLED, false));
-
         // 2. Re-enable preserves revocationVersion and revokedThroughSec
         clock.advance(60);
         var e2 = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true);
@@ -384,11 +405,19 @@ class SecurityEventsTest {
         cb2.rollback();
         assertEquals(1, wakeCount.get()); // rollback did not wake
 
-        // 3. SESSIONS_REVOKED keeps stateVersion=2, increments revocationVersion=2
+        // RR-003: Admin re-enable after native permanent brute-force lockout (state was ENABLED) must still emit ACCOUNT_ENABLED
+        clock.advance(30);
+        var eLockoutRecover = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true);
+        assertNotNull(eLockoutRecover);
+        assertEquals(3L, eLockoutRecover.outbox().getStateVersion());
+        assertEquals(1L, eLockoutRecover.outbox().getRevocationVersion());
+        assertEquals(e1.outbox().getRevokedThroughSec(), eLockoutRecover.outbox().getRevokedThroughSec());
+
+        // 3. SESSIONS_REVOKED keeps stateVersion=3, increments revocationVersion=2
         clock.advance(60);
         var e3 = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_SESSIONS_REVOKED, true);
         assertNotNull(e3);
-        assertEquals(2L, e3.outbox().getStateVersion());
+        assertEquals(3L, e3.outbox().getStateVersion());
         assertEquals(2L, e3.outbox().getRevocationVersion());
         assertEquals(clock.instant().getEpochSecond(), e3.outbox().getRevokedThroughSec());
 
@@ -411,7 +440,7 @@ class SecurityEventsTest {
         var eDel = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_DELETED, false);
         assertNotNull(eDel);
         assertEquals("DELETED", eDel.outbox().getAccountStatus());
-        assertEquals(3L, eDel.outbox().getStateVersion());
+        assertEquals(4L, eDel.outbox().getStateVersion());
         assertEquals(4L, eDel.outbox().getRevocationVersion());
         assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true));
         assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_SESSIONS_REVOKED, false));
@@ -494,6 +523,33 @@ class SecurityEventsTest {
 
     @Test
     void dispatcherStateMachineBackoffDegradedAndLiveHttpResignOver300s() throws Exception {
+        // RR-001: Native claim SQL qualifies own table with Hibernate's {h-schema} placeholder for custom KC_DB_SCHEMA
+        assertTrue(SecurityEventDispatcher.CLAIM_SQL.contains("{h-schema}cn_security_event_delivery"));
+
+        // RR-002: Signing failure during deliver() yields RETRYING (signing_error) so attemptCount/backoff still advance
+        var badCfg = mock(SecurityEventConfig.class);
+        var badRealmCfg = new SecurityEventConfig.RealmConfig("kc-central-main", "https://idp.example.edu.cn/realms/cn-example",
+                List.of(new SecurityEventConfig.Target("PLATFORM", "https://platform.example.edu.cn",
+                        java.net.URI.create("https://platform.example.edu.cn/api/v1/auth/security-events"))));
+        when(badCfg.loadTargets()).thenReturn(new SecurityEventConfig.TargetsConfig(Map.of("cn-example", badRealmCfg)));
+        when(badCfg.loadSigningKey()).thenReturn(new SecurityEventConfig.SigningKeyConfig("kid-bad", "UNKNOWN_ALG", generateKeyPair("EdDSA").getPrivate()));
+        var badOutbox = new SecurityEventOutboxEntity();
+        badOutbox.setEventId("evt_bad");
+        badOutbox.setSourceRef("kc-central-main");
+        badOutbox.setSubject("sub-1");
+        badOutbox.setEventType(SecurityEventOutboxService.TYPE_DISABLED);
+        badOutbox.setOccurredAtSec(1797113400L);
+        badOutbox.setAccountStatus(SecurityEventOutboxService.STATUS_DISABLED);
+        badOutbox.setStateVersion(1L);
+        badOutbox.setRevocationVersion(1L);
+        badOutbox.setRevokedThroughSec(1797113400L);
+        try (var badDisp = new SecurityEventDispatcher(null, badCfg, new TestState.Time(),
+                (u, t, i) -> { throw new AssertionError("HTTP must not be called on signing failure"); })) {
+            var signErr = badDisp.deliver(new SecurityEventDispatcher.ClaimedDelivery("dlv_bad", "cn-example", "PLATFORM", badOutbox));
+            assertEquals(SecurityEventDispatcher.OutcomeKind.RETRYING, signErr.kind());
+            assertEquals("signing_error", signErr.errorCode());
+        }
+
         // Classification & backoff progression (attempts 1..10)
         var d = new SecurityEventDeliveryEntity();
         d.setDeliveryId("dlv_0123456789abcdef0123456789abcdef");

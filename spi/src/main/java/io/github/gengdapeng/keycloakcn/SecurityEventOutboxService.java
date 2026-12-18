@@ -200,8 +200,6 @@ final class SecurityEventOutboxService {
                                              SecurityEventConfig.RealmConfig realmConfig, String subject,
                                              String eventType, boolean currentEnabled, String opKey) {
         if (state != null && STATUS_DELETED.equals(state.getAccountStatus())) return null;
-        if (TYPE_DISABLED.equals(eventType) && state != null && STATUS_DISABLED.equals(state.getAccountStatus())) return null;
-        if (TYPE_ENABLED.equals(eventType) && state != null && STATUS_ENABLED.equals(state.getAccountStatus())) return null;
 
         long nowMs = clock.millis();
         long nowSec = nowMs / 1000L;
