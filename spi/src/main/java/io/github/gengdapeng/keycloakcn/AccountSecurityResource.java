@@ -48,6 +48,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     private static final Pattern LOGIN_REF = Pattern.compile("[a-zA-Z0-9._:-]{8,128}");
     private static final Pattern PROOF_TOKEN = Pattern.compile("[a-f0-9]{64}");
     private static final Pattern REG_REF = Pattern.compile("[a-zA-Z][a-zA-Z0-9._-]{7,63}");
+    private static final Pattern DELIVERY_ID = Pattern.compile("[a-zA-Z0-9._-]{8,64}");
 
     private final KeycloakSession session;
 
@@ -64,6 +65,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     public record PasswordActionPrepareInput(String subject, String targetClientId, String channel, String platformLoginRef, String operationId) {}
     public record RevokeSessionsInput(String subject, String channel, String platformLoginRef, String operationId,
                                       String keepIdpSessionId, String onlyIdpSessionId) {}
+    public record AuthorizationRevokedInput(String subject, String operationId) {}
 
     private record Caller(RealmModel realm, ClientModel client, CnSettings policy, CnSettings sms, int proofTtl, int ticketTtl) {
         String oldOtpKey(String subject, String channel, String loginRef, String operationId) {
@@ -984,6 +986,83 @@ public final class AccountSecurityResource implements RealmResourceProvider {
                 ? failure(404, "not_found") : response(200, Map.of("subject", user.getId()));
     }
 
+    @GET
+    @Path("security-events/deliveries/{deliveryId}")
+    public Response securityEventDelivery(@PathParam("deliveryId") String deliveryId) {
+        var caller = authorize();
+        String validId = deliveryId(deliveryId);
+        var snapshot = SecurityEventListenerProvider.sharedStore().findDelivery(session, caller.realm().getId(), validId);
+        if (snapshot == null) return failure(404, "not_found");
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("deliveryId", snapshot.deliveryId());
+        payload.put("eventId", snapshot.eventId());
+        payload.put("sourceRef", snapshot.sourceRef());
+        payload.put("subject", snapshot.subject());
+        payload.put("targetId", snapshot.targetId());
+        payload.put("endpointUrl", snapshot.endpointUrl());
+        payload.put("audienceOrigin", snapshot.audienceOrigin());
+        payload.put("eventType", snapshot.eventType().name());
+        payload.put("accountStatus", snapshot.accountStatus().name());
+        payload.put("stateVersion", Long.toString(snapshot.stateVersion()));
+        payload.put("revocationVersion", Long.toString(snapshot.revocationVersion()));
+        payload.put("revokedThrough", snapshot.revokedThroughSec() == null
+                ? null : SecurityEventModels.formatUtcIso(snapshot.revokedThroughSec()));
+        payload.put("occurredAt", SecurityEventModels.formatUtcIso(snapshot.occurredAtSec()));
+        payload.put("status", snapshot.status().name());
+        payload.put("attemptCount", snapshot.attemptCount());
+        payload.put("nextAttemptAt", snapshot.nextAttemptAt() == null
+                ? null : SecurityEventModels.formatUtcIso(snapshot.nextAttemptAt()));
+        payload.put("lastHttpStatus", snapshot.lastHttpStatus());
+        payload.put("lastErrorCode", snapshot.lastErrorCode());
+        payload.put("deliveredAt", snapshot.deliveredAt() == null
+                ? null : SecurityEventModels.formatUtcIso(snapshot.deliveredAt()));
+        payload.put("receiverAuditRef", snapshot.receiverAuditRef());
+        payload.put("createdAt", SecurityEventModels.formatUtcIso(snapshot.createdAt()));
+        return response(200, payload);
+    }
+
+    @POST
+    @Path("security-events/deliveries/{deliveryId}/replay")
+    public Response replaySecurityEventDelivery(@PathParam("deliveryId") String deliveryId) {
+        var caller = authorize();
+        String validId = deliveryId(deliveryId);
+        var outcome = SecurityEventListenerProvider.sharedStore().replayDelivery(session, caller.realm().getId(), validId);
+        return switch (outcome) {
+            case NOT_FOUND -> failure(404, "not_found");
+            case ALREADY_DELIVERED -> failure(409, "already_delivered");
+            case REPLAYED -> response(200, Map.of("status", "REPLAY_SCHEDULED", "deliveryId", validId));
+        };
+    }
+
+    @POST
+    @Path("security-events/authorization-revoked")
+    public Response recordAuthorizationRevoked(AuthorizationRevokedInput input) {
+        var caller = authorize();
+        if (input == null) return failure(400, "invalid_request");
+        String subject = subject(input.subject());
+        operationId(input.operationId());
+        var realmCfg = SecurityEventListenerProvider.sharedConfig().forRealm(caller.realm());
+        if (realmCfg == null) return failure(503, "unavailable");
+        var user = session.users().getUserById(caller.realm(), subject);
+        if (user == null || user.isServiceAccount()) return failure(403, "account_unavailable");
+        var recorded = SecurityEventListenerProvider.sharedStore()
+                .recordAuthorizationRevoked(session, caller.realm(), realmCfg, subject, user.isEnabled());
+        if (recorded == null) return failure(409, "account_deleted");
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("status", "RECORDED");
+        payload.put("eventId", recorded.eventId());
+        payload.put("subject", recorded.subject());
+        payload.put("eventType", recorded.eventType().name());
+        payload.put("accountStatus", recorded.accountStatus().name());
+        payload.put("stateVersion", Long.toString(recorded.stateVersion()));
+        payload.put("revocationVersion", Long.toString(recorded.revocationVersion()));
+        payload.put("revokedThrough", recorded.revokedThroughSec() == null
+                ? null : SecurityEventModels.formatUtcIso(recorded.revokedThroughSec()));
+        payload.put("occurredAt", SecurityEventModels.formatUtcIso(recorded.occurredAtSec()));
+        payload.put("deliveryCount", recorded.deliveryCount());
+        return response(200, payload);
+    }
+
     private String issueProof(Caller caller, String subject, String channel, String loginRef, String opId,
                               String oldPhone, String oldRev, String verificationMethod) {
         String proofToken = Crypto.randomHex(32);
@@ -1097,6 +1176,11 @@ public final class AccountSecurityResource implements RealmResourceProvider {
 
     private static String operationId(String input) {
         if (input == null || !OPERATION_ID.matcher(input).matches()) throw new WebApplicationException(failure(400, "operation_id_invalid"));
+        return input;
+    }
+
+    private static String deliveryId(String input) {
+        if (input == null || !DELIVERY_ID.matcher(input).matches()) throw new WebApplicationException(failure(400, "delivery_id_invalid"));
         return input;
     }
 

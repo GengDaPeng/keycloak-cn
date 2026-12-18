@@ -36,7 +36,7 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.6`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.7`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 
@@ -158,6 +158,15 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 - **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示、写盘与 `initiatedActionCanceled` 全链路单胜者校验 `subject` 与新鲜认证，并发首设密按主体加库锁重查凭据防 TOCTOU，同 PG 事务落库只读多值回执属性 `cn_pwd_op`（保留 30 天），并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}`（可选 `?subject=...`）优先读缓存并在缓存丢失时回查 PG `cn_pwd_op` 持久回执。
 - **受控会话吊销**：`POST /sessions/revoke-others`（可选 `keepIdpSessionId`，校验归属后仅保留该会话并清除其余在线与离线会话；省略则全清）与 `POST /sessions/revoke-all`（可选 `onlyIdpSessionId` 精确清理单会话；省略则全清在线与离线会话），均触发 OIDC Back-Channel Logout 并记 `LOGOUT` 审计事件。
 - **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`（拒绝服务账号）。
+- **安全事件投递查询、人工重放与主体级授权撤销**：`GET /security-events/deliveries/{deliveryId}` 查询本 Realm 投递与事件快照；`POST /security-events/deliveries/{deliveryId}/replay` 对隔离态（`QUARANTINED`）或阻断/降级投递显式重放（已投递返回 `409 already_delivered`）；`POST /security-events/authorization-revoked` 触发主体级 `AUTHORIZATION_REVOKED`。
+
+### 源端账号安全事件捕获与外发（Outbox / `secevent+jwt`）
+
+SPI 通过 `JpaEntityProvider` + Liquibase 在 Keycloak PostgreSQL 中建立 `cn_subject_security_state`、`cn_security_event_outbox`、`cn_security_event_delivery` 三表，并以全局 `EventListenerProvider`（`cn-security-events`）与 `UserModel.UserRemovedEvent` 在同一数据库事务内（经 PostgreSQL `pg_advisory_xact_lock` 串行化）捕获中央账号安全事件：
+
+- **捕获范围**：Admin `USER UPDATE` 真实 `enabled` 翻转（`ACCOUNT_DISABLED` / `ACCOUNT_ENABLED`，启用保留累计 `revocationVersion` 与 `revokedThrough`）、Admin/自助删号（`ACCOUNT_DELETED`）、Admin `POST /users/{id}/logout` 与 `PUT /users/{id}/reset-password`（`SESSIONS_REVOKED`）、私网 `POST /cn-account-security/security-events/authorization-revoked`（`AUTHORIZATION_REVOKED`）。
+- **零误报护栏**：普通资料更新、自助改密/换号、`revoke-others`/`revoke-all`、单会话删除、普通 Web `LOGOUT`、单客户端 `REVOKE_GRANT`、服务账号与事务回滚均不写入 outbox。
+- **配置注入与投递状态机**：通过受保护只读文件注入 `KC_CN_SECURITY_EVENT_TARGETS_FILE`（示例见 [security-event-targets.example.json](examples/security-event-targets.example.json)）与 `KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE`（`version: 1`、`kid`、`alg` ∈ `EdDSA/RS256/ES256/PS256`、`privateKeyPem`，严禁写入 Realm JSON 或日志；未配置时优雅关闭）。每次投递现签短期 `typ: "secevent+jwt"` Compact-JWS（`exp = iat + 300`、新 `jti`）并以 `Authorization: Bearer <JWS>` + 空 JSON `{}` POST 至目标。后台通过 `TimerProvider`（默认 5s，`KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS`）与事务提交后即时唤醒 + `FOR UPDATE SKIP LOCKED`（30s 租约）调度：200 且 `data.processingStatus == "APPLIED"` 记为 `DELIVERED`；超时/429/5xx 进入有界抖动退避 `RETRYING`（`1s→2s→5s→15s→30s→60s→5m→15m`），10 次后切 `DEGRADED_RETRYING`（每 15m 持续续投 + 高优告警，永不终结为 `DEAD`）；401/403 切 `AUTH_BLOCKED`（5m 重探）；400/409 切 `QUARANTINED` 供私网查询与人工重放。
 
 发码网关明确未发（4xx 且非 408、501、建连前异常、阿里云明确非 `OK` 业务错误码）返回 `503 {"error":"sms_not_sent","deliveryStatus":"NOT_SENT"}` 并按归属安全释放本次预占配额；408、500/502/503/504、超时或缺失业务码返回 `503 {"error":"unavailable","deliveryStatus":"UNKNOWN"}` 并保留配额。`cn-own-phone` 同步接入同一套 5A 配额与投递语义。
 

@@ -1,5 +1,6 @@
 """Independent local contracts for SMS carriers and browser identity providers."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -51,6 +52,8 @@ class State:
         self.consent_accept_status = 200
         self.consent_linked = {}
         self.webhook_status = {}
+        self.security_events = []
+        self.security_event_status = {}
 
     def count(self, label):
         self.counts[label] += 1
@@ -111,7 +114,7 @@ class Mock(BaseHTTPRequestHandler):
             self.raw(200, b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900"><path fill="#24584f" d="M0 0h800v900H0z"/><circle fill="#78cfb3" cx="400" cy="450" r="190"/><path fill="#16534c" d="m290 460 110-140 110 140-110 140z"/></svg>', "image/svg+xml")
         elif path == "/mock/feishu/oauth/v3/token":
             self.token("feishu", query, body)
-        elif path in {"/mock/stats", "/mock/sms", "/mock/control", "/mock/consent-control", "/mock/consent-linked", "/mock/webhook-mode"}:
+        elif path in {"/mock/stats", "/mock/sms", "/mock/control", "/mock/consent-control", "/mock/consent-linked", "/mock/webhook-mode", "/mock/security-events-mode", "/mock/security-events-log"}:
             require(hmac.compare_digest(self.headers.get("X-E2E-Fixture", ""), FIXTURE), "fixture access")
             if path.endswith("/stats"):
                 self.reply(200, dict(STATE.counts))
@@ -130,11 +133,24 @@ class Mock(BaseHTTPRequestHandler):
                 else:
                     STATE.webhook_status[data["phone"]] = int(data["status"])
                 self.reply(200, {})
+            elif path.endswith("/security-events-mode"):
+                data = json.loads(body)
+                target = data["target"]
+                require(target in {"platform", "school-a"}, "unknown security event target")
+                if data.get("status") is None:
+                    STATE.security_event_status.pop(target, None)
+                else:
+                    STATE.security_event_status[target] = int(data["status"])
+                self.reply(200, {})
+            elif path.endswith("/security-events-log"):
+                self.reply(200, list(STATE.security_events))
             else:
                 data = json.loads(body)
                 require(data["provider"] in PROVIDERS, "unknown fixture provider")
                 STATE.variants[data["provider"]] = data["variant"]
                 self.reply(200, {})
+        elif path in {"/mock/security-events/platform", "/mock/security-events/school-a"}:
+            self.security_event(path.rsplit("/", 1)[1], body)
         elif path in {"/mock/consent/policies", "/mock/consent/accept", "/mock/consent/linked"}:
             self.consent(path, body)
         elif path == "/mock/aliyun":
@@ -209,6 +225,64 @@ class Mock(BaseHTTPRequestHandler):
             self.deferred_ack = (204, None)
         else:
             self.reply(204, None)
+
+    def security_event(self, target, body):
+        require(self.command == "POST" and self.headers["Content-Type"] == "application/json", "invalid security event method or media type")
+        require(json.loads(body) == {}, "security event body must be empty JSON object")
+        auth = self.headers.get("Authorization", "")
+        require(auth.startswith("Bearer "), "missing Bearer token")
+        token = auth.removeprefix("Bearer ")
+        parts = token.split(".")
+        require(len(parts) == 3, "invalid compact JWS")
+        def b64json(segment):
+            padded = segment + "=" * (-len(segment) % 4)
+            return json.loads(base64.urlsafe_b64decode(padded))
+        header = b64json(parts[0])
+        claims = b64json(parts[1])
+        require(set(header.keys()) == {"alg", "kid", "typ"}, "unexpected JWS header keys")
+        require(header["alg"] == "EdDSA" and header["kid"] == "e2e-secevent-1" and header["typ"] == "secevent+jwt", "invalid JWS header")
+        expected_keys = {
+            "iss", "aud", "iat", "exp", "jti",
+            "schemaVersion", "eventId", "sourceRef", "subject", "targetSchoolId",
+            "scope", "eventType", "occurredAt", "stateVersion", "accountStatus",
+            "revocationVersion", "revokedThrough",
+        }
+        require(set(claims.keys()) == expected_keys, "unexpected security event claim keys")
+        expected_target_id = "PLATFORM" if target == "platform" else "org_000000000000000000000001"
+        expected_aud = ("https://platform.e2e.test" if target == "platform" else "https://school-a.e2e.test") + "/api/v1/auth/security-events"
+        require(claims["iss"] == "https://idp.e2e.test/realms/cn-example", "wrong iss")
+        require(claims["aud"] == expected_aud, "wrong aud")
+        require(claims["targetSchoolId"] == expected_target_id, "wrong targetSchoolId")
+        require(claims["schemaVersion"] == 1 and claims["scope"] == "SOURCE_SUBJECT" and claims["sourceRef"] == "kc-e2e-main", "wrong fixed claims")
+        now_sec = int(datetime.now(timezone.utc).timestamp())
+        require(0 < claims["exp"] - claims["iat"] <= 300 and abs(now_sec - claims["iat"]) <= 30, "invalid token window")
+        forced = STATE.security_event_status.get(target, 200)
+        audit_ref = "aud_mock_" + secrets.token_hex(8) if forced == 200 else None
+        STATE.count("securityEvent_" + target)
+        STATE.security_events.append({
+            "target": target,
+            "status": forced,
+            "token": token,
+            "header": header,
+            "claims": claims,
+            "auditRef": audit_ref,
+        })
+        if forced == 200:
+            self.reply(200, {
+                "code": "OK",
+                "data": {
+                    "eventId": claims["eventId"],
+                    "processingStatus": "APPLIED",
+                    "outcome": "UPDATED",
+                    "appliedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "auditRef": audit_ref,
+                    "idempotentReplay": False,
+                },
+            })
+        elif forced == 409:
+            self.reply(409, {"code": "COMMON.STATE_CONFLICT", "data": {"reasonCode": "AUTH.SECURITY_EVENT_VERSION_CONFLICT"}})
+        else:
+            self.reply(forced, {"code": f"FORCED_{forced}"})
 
     def consent(self, path, body):
         timestamp = self.headers["X-Keycloak-CN-Timestamp"]

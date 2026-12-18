@@ -42,6 +42,10 @@ from shutil import rmtree
 import sys
 root = Path(sys.argv[1])
 (root / "cn-example-realm.json").unlink(missing_ok=True)
+(root / "security-event-signing-key.json").unlink(missing_ok=True)
+(root / "security-event-targets.json").unlink(missing_ok=True)
+(root / "secevent-priv.pem").unlink(missing_ok=True)
+(root / "secevent-pub.pem").unlink(missing_ok=True)
 for directory in ("work", "chromium", "npm-cache"):
     path = root / directory
     if path.is_dir():
@@ -144,6 +148,44 @@ wait_until 30 curl -fsS --max-time 4 "$E2E_ORIGIN/mock/ready"
 
 python3 "$here/fixture.py" "$artifacts/cn-example-realm.json"
 chmod a+r "$artifacts/cn-example-realm.json"
+
+# Generate ephemeral Ed25519 signing key and targets manifest for security event outbox E2E (cleaned up on EXIT).
+openssl genpkey -algorithm ED25519 -out "$artifacts/secevent-priv.pem" 2>/dev/null
+openssl pkey -in "$artifacts/secevent-priv.pem" -pubout -out "$artifacts/secevent-pub.pem" 2>/dev/null
+python3 - "$artifacts" <<'PYTHON'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+priv_pem = (root / "secevent-priv.pem").read_text(encoding="utf-8")
+(root / "security-event-signing-key.json").write_text(json.dumps({
+    "version": 1,
+    "kid": "e2e-secevent-1",
+    "alg": "EdDSA",
+    "privateKeyPem": priv_pem,
+}), encoding="utf-8")
+(root / "security-event-targets.json").write_text(json.dumps({
+    "version": 1,
+    "realms": [{
+        "realm": "cn-example",
+        "sourceRef": "kc-e2e-main",
+        "issuer": "https://idp.e2e.test/realms/cn-example",
+        "targets": [
+            {
+                "targetId": "PLATFORM",
+                "endpointUrl": "http://mock:9000/mock/security-events/platform",
+                "audienceOrigin": "https://platform.e2e.test",
+            },
+            {
+                "targetId": "org_000000000000000000000001",
+                "endpointUrl": "http://mock:9000/mock/security-events/school-a",
+                "audienceOrigin": "https://school-a.e2e.test",
+            },
+        ],
+    }],
+}), encoding="utf-8")
+PYTHON
+chmod a+r "$artifacts/security-event-signing-key.json" "$artifacts/security-event-targets.json" "$artifacts/secevent-pub.pem"
+export E2E_SECEVENT_PUBKEY_PATH="$artifacts/secevent-pub.pem"
 start_server() {
   docker run -d --name "$keycloak" --network "container:$wire" \
     -e KC_DB_URL=jdbc:postgresql://postgres:5432/keycloak -e KC_DB_USERNAME=keycloak \
@@ -168,6 +210,11 @@ docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
 # Keycloak augments this disposable container to discover the newly mounted service implementation.
 start_server -e KC_DB_POOL_INITIAL_SIZE=4 -e KC_DB_POOL_MIN_SIZE=4 -e KC_DB_POOL_MAX_SIZE=4 \
+  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-security-event-targets.json \
+  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/opt/keycloak/conf/cn-security-event-signing-key.json \
+  -e KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS=1000 \
+  -v "$artifacts/security-event-targets.json:/opt/keycloak/conf/cn-security-event-targets.json:ro" \
+  -v "$artifacts/security-event-signing-key.json:/opt/keycloak/conf/cn-security-event-signing-key.json:ro" \
   -v "$work/captcha-fixture.jar:/opt/keycloak/providers/captcha-fixture.jar:ro" \
   "$image" start --db=postgres --import-realm
 if [[ "$(docker exec "$keycloak" printenv LIQUIBASE_ANALYTICS_ENABLED)" != false ]]; then
@@ -185,6 +232,71 @@ SELECT id AS test_subject FROM user_entity WHERE username='unverified' AND realm
 ALTER TABLE user_attribute ADD CONSTRAINT e2e_reject_revision CHECK (user_id <> :'test_subject' OR name <> 'cn_phone_rev');
 SQL
 E2E_SCREENSHOT_DIR="$artifacts/screenshots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
+
+# Verify >300s offline backlog re-signing & recovery on sec-outbox-offline (while school-a is still 503).
+offline_row=""
+for ((i = 0; i < 15; i++)); do
+  offline_row=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+    SELECT o.event_id || '|' || d.delivery_id FROM cn_security_event_delivery d
+    JOIN cn_security_event_outbox o ON o.event_id = d.event_id
+    JOIN user_entity u ON u.id = o.subject
+    WHERE u.username = 'sec-outbox-offline' AND d.target_id = 'org_000000000000000000000001' AND d.status IN ('RETRYING', 'DEGRADED_RETRYING')
+    LIMIT 1
+  ")
+  [[ -n "$offline_row" ]] && break
+  sleep 1
+done
+[[ -n "$offline_row" ]]
+offline_event_id="${offline_row%%|*}"
+offline_dlv_id="${offline_row##*|}"
+sleep 2
+docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -v event_id="$offline_event_id" -U keycloak -d keycloak <<'SQL'
+UPDATE cn_security_event_outbox
+   SET occurred_at_sec = occurred_at_sec - 360,
+       revoked_through_sec = revoked_through_sec - 360,
+       created_at = created_at - 360
+ WHERE event_id = :'event_id';
+SQL
+curl -fsS -X POST "$E2E_ORIGIN/mock/security-events-mode" \
+  -H "X-E2E-Fixture: $E2E_FIXTURE" -H "Content-Type: application/json" \
+  -d '{"target":"school-a","status":200}' >/dev/null
+docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -v dlv_id="$offline_dlv_id" -U keycloak -d keycloak <<'SQL'
+UPDATE cn_security_event_delivery
+   SET next_attempt_at = extract(epoch from now())::bigint - 1,
+       locked_until = NULL
+ WHERE delivery_id = :'dlv_id';
+SQL
+node "$runner/browser.mjs" --verify-offline-recovery "$offline_event_id" "$offline_dlv_id" | tee -a "$artifacts/browser.log"
+
+# Verify QUARANTINED delivery inspection & manual replay on sec-outbox-quarantine (QUARANTINED never auto-retries).
+quarantine_dlv=""
+for ((i = 0; i < 15; i++)); do
+  quarantine_dlv=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+    SELECT d.delivery_id FROM cn_security_event_delivery d
+    JOIN cn_security_event_outbox o ON o.event_id = d.event_id
+    JOIN user_entity u ON u.id = o.subject
+    WHERE u.username = 'sec-outbox-quarantine' AND d.target_id = 'org_000000000000000000000001' AND d.status = 'QUARANTINED'
+    LIMIT 1
+  ")
+  [[ -n "$quarantine_dlv" ]] && break
+  sleep 1
+done
+[[ -n "$quarantine_dlv" ]]
+node "$runner/browser.mjs" --replay-delivery "$quarantine_dlv" | tee -a "$artifacts/browser.log"
+
+# Verify transactional rollback on outbox failure emits zero state/outbox/delivery rows and keeps user enabled.
+docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
+SELECT id AS rb_subject FROM user_entity WHERE username='sec-outbox-rollback' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset
+ALTER TABLE cn_security_event_outbox ADD CONSTRAINT e2e_reject_sec_rollback CHECK (subject <> :'rb_subject');
+SQL
+node "$runner/browser.mjs" --verify-rollback | tee -a "$artifacts/browser.log"
+rb_counts=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+  WITH u AS (SELECT id FROM user_entity WHERE username='sec-outbox-rollback' AND realm_id=(SELECT id FROM realm WHERE name='cn-example'))
+  SELECT (SELECT count(*) FROM cn_subject_security_state WHERE subject IN (SELECT id FROM u))
+      || ',' || (SELECT count(*) FROM cn_security_event_outbox WHERE subject IN (SELECT id FROM u))
+")
+[[ "$rb_counts" == "0,0" ]]
+docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_sec_rollback"' >/dev/null
 
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
