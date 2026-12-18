@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
@@ -16,6 +16,8 @@ import java.security.Signature;
 import java.security.interfaces.ECPrivateKey;
 import java.security.interfaces.EdECPrivateKey;
 import java.security.interfaces.RSAPrivateKey;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.PSSParameterSpec;
@@ -28,17 +30,19 @@ import org.jboss.logging.Logger;
 
 /**
  * Loads the dedicated security-event signing key from {@code KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE}
- * (never from Realm JSON or logs) and freshly signs short-lived Compact-JWS tokens ({@code typ: "secevent+jwt"})
- * on every delivery attempt. Supports hot key rotation via file mtime checks.
+ * (protected owner-only regular file, never from Realm JSON or logs) and freshly signs short-lived
+ * Compact-JWS tokens ({@code typ: "secevent+jwt"}, fixed {@code exp = iat + 300}) on every delivery attempt.
  */
 final class SecurityEventSigner {
     static final String TOKEN_TYP = "secevent+jwt";
     static final String SCOPE = "SOURCE_SUBJECT";
     static final int SCHEMA_VERSION = 1;
+    static final int TOKEN_TTL_SECONDS = 300;
     private static final Set<String> ALLOWED_ALGS = Set.of("EdDSA", "RS256", "ES256", "PS256");
     private static final Set<String> KEY_FILE_KEYS = Set.of("version", "kid", "alg", "privateKeyPem");
     private static final long MAX_KEY_BYTES = 64L * 1024L;
     private static final Base64.Encoder B64URL = Base64.getUrlEncoder().withoutPadding();
+    private static final ECParameterSpec P256_PARAMS = loadP256Params();
     private static final Logger LOG = Logger.getLogger(SecurityEventSigner.class);
 
     // Explicit ALWAYS serialization ensures "revokedThrough": null is always emitted in JWT claims.
@@ -63,7 +67,7 @@ final class SecurityEventSigner {
 
     record SignedToken(String compactJws, String jti, long iat, long exp, String kid, String alg) {}
 
-    private record CachedKey(Path path, long mtimeNanos, long size, SigningKey key) {}
+    private record CachedKey(Path path, SecurityEventConfig.FileStamp stamp, SigningKey key) {}
 
     private final Function<String, String> env;
     private volatile CachedKey cached;
@@ -76,17 +80,14 @@ final class SecurityEventSigner {
         this.env = env;
     }
 
-    SignedToken sign(SigningInput input, Instant now, int ttlSeconds) {
+    SignedToken sign(SigningInput input, Instant now) {
         SigningKey key = loadKey();
-        return signWithKey(key, input, now, ttlSeconds);
+        return signWithKey(key, input, now);
     }
 
-    static SignedToken signWithKey(SigningKey key, SigningInput input, Instant now, int ttlSeconds) {
-        if (ttlSeconds <= 0 || ttlSeconds > 300) {
-            throw new IllegalArgumentException("Security event token TTL must be within 1..300 seconds");
-        }
+    static SignedToken signWithKey(SigningKey key, SigningInput input, Instant now) {
         long iat = now.getEpochSecond();
-        long exp = iat + ttlSeconds;
+        long exp = iat + TOKEN_TTL_SECONDS;
         String jti = "dlv_" + Crypto.randomHex(12);
 
         var header = new LinkedHashMap<String, Object>();
@@ -130,19 +131,13 @@ final class SecurityEventSigner {
         Path path = Path.of(file.strip());
         CachedKey current = cached;
         try {
-            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
-            if (!attrs.isRegularFile() || attrs.size() > MAX_KEY_BYTES) {
-                throw new IllegalArgumentException("Signing key path must be a regular bounded file");
-            }
-            long mtimeNanos = attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
-                    + attrs.lastModifiedTime().toInstant().getNano();
-            if (current != null && current.path().equals(path)
-                    && current.mtimeNanos() == mtimeNanos && current.size() == attrs.size()) {
+            SecurityEventConfig.FileStamp stamp = SecurityEventConfig.inspectProtectedFile(path, MAX_KEY_BYTES);
+            if (current != null && current.path().equals(path) && current.stamp().equals(stamp)) {
                 return current.key();
             }
             String content = Files.readString(path, StandardCharsets.UTF_8);
             SigningKey parsed = parseKeyFile(content);
-            cached = new CachedKey(path, mtimeNanos, attrs.size(), parsed);
+            cached = new CachedKey(path, stamp, parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             LOG.error("cn_security_event_signing_key_load_failed");
@@ -214,10 +209,8 @@ final class SecurityEventSigner {
                 }
                 case "ES256" -> {
                     PrivateKey k = KeyFactory.getInstance("EC").generatePrivate(spec);
-                    if (!(k instanceof ECPrivateKey ec)
-                            || ec.getParams().getCurve().getField().getFieldSize() != 256
-                            || ec.getParams().getOrder().bitLength() != 256) {
-                        throw new IllegalArgumentException("ES256 requires a P-256 EC private key");
+                    if (!(k instanceof ECPrivateKey ec) || !isSecp256r1(ec.getParams())) {
+                        throw new IllegalArgumentException("ES256 requires a secp256r1 (P-256) EC private key");
                     }
                     yield k;
                 }
@@ -225,6 +218,24 @@ final class SecurityEventSigner {
             };
         } catch (GeneralSecurityException e) {
             throw new IllegalArgumentException("Private key does not match algorithm " + alg);
+        }
+    }
+
+    private static boolean isSecp256r1(ECParameterSpec params) {
+        return params != null
+                && P256_PARAMS.getCurve().equals(params.getCurve())
+                && P256_PARAMS.getGenerator().equals(params.getGenerator())
+                && P256_PARAMS.getOrder().equals(params.getOrder())
+                && P256_PARAMS.getCofactor() == params.getCofactor();
+    }
+
+    private static ECParameterSpec loadP256Params() {
+        try {
+            AlgorithmParameters params = AlgorithmParameters.getInstance("EC");
+            params.init(new ECGenParameterSpec("secp256r1"));
+            return params.getParameterSpec(ECParameterSpec.class);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("secp256r1 curve parameters unavailable", e);
         }
     }
 

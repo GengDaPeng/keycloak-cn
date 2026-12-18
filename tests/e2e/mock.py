@@ -54,6 +54,7 @@ class State:
         self.webhook_status = {}
         self.security_events = []
         self.security_event_status = {}
+        self.security_event_subject_status = {}
 
     def count(self, label):
         self.counts[label] += 1
@@ -137,10 +138,18 @@ class Mock(BaseHTTPRequestHandler):
                 data = json.loads(body)
                 target = data["target"]
                 require(target in {"platform", "school-a"}, "unknown security event target")
-                if data.get("status") is None:
-                    STATE.security_event_status.pop(target, None)
+                subject = data.get("subject")
+                if subject:
+                    key = (target, subject)
+                    if data.get("status") is None:
+                        STATE.security_event_subject_status.pop(key, None)
+                    else:
+                        STATE.security_event_subject_status[key] = int(data["status"])
                 else:
-                    STATE.security_event_status[target] = int(data["status"])
+                    if data.get("status") is None:
+                        STATE.security_event_status.pop(target, None)
+                    else:
+                        STATE.security_event_status[target] = int(data["status"])
                 self.reply(200, {})
             elif path.endswith("/security-events-log"):
                 self.reply(200, list(STATE.security_events))
@@ -255,8 +264,9 @@ class Mock(BaseHTTPRequestHandler):
         require(claims["targetSchoolId"] == expected_target_id, "wrong targetSchoolId")
         require(claims["schemaVersion"] == 1 and claims["scope"] == "SOURCE_SUBJECT" and claims["sourceRef"] == "kc-e2e-main", "wrong fixed claims")
         now_sec = int(datetime.now(timezone.utc).timestamp())
-        require(0 < claims["exp"] - claims["iat"] <= 300 and abs(now_sec - claims["iat"]) <= 30, "invalid token window")
-        forced = STATE.security_event_status.get(target, 200)
+        require(claims["exp"] - claims["iat"] == 300 and abs(now_sec - claims["iat"]) <= 30, "invalid token window")
+        forced = STATE.security_event_subject_status.get(
+            (target, claims["subject"]), STATE.security_event_status.get(target, 200))
         audit_ref = "aud_mock_" + secrets.token_hex(8) if forced == 200 else None
         STATE.count("securityEvent_" + target)
         STATE.security_events.append({

@@ -3,6 +3,7 @@ package io.github.gengdapeng.keycloakcn;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import java.time.Clock;
+import java.util.List;
 import java.util.Objects;
 import org.hibernate.dialect.PostgreSQLDialect;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
@@ -13,7 +14,7 @@ import org.keycloak.models.RealmModel;
 
 /**
  * Transactional PostgreSQL state machine for subject security state, outbox events, and per-target deliveries.
- * All writes execute in the caller's active JPA transaction behind a PostgreSQL transaction-scoped advisory lock
+ * All writes execute in the caller's active JPA transaction behind PostgreSQL transaction-scoped advisory locks
  * ({@code pg_advisory_xact_lock(hashtextextended('cn:sec-state:' || realmId || ':' || subject, 0))}).
  */
 final class SecurityEventStore {
@@ -22,6 +23,16 @@ final class SecurityEventStore {
         NOT_FOUND,
         ALREADY_DELIVERED
     }
+
+    enum AuthorizationRevokedStatus {
+        RECORDED,
+        IDEMPOTENT_REPLAY,
+        OPERATION_CONFLICT,
+        ACCOUNT_DELETED,
+        ACCOUNT_UNAVAILABLE
+    }
+
+    record AuthorizationRevokedResult(AuthorizationRevokedStatus status, SecurityEventModels.RecordedEvent event) {}
 
     private final Clock clock;
     private final Runnable onCommitWakeup;
@@ -36,12 +47,11 @@ final class SecurityEventStore {
             RealmModel realm,
             SecurityEventConfig.RealmConfig config,
             String subject,
-            boolean targetEnabled,
-            boolean requireExistingState) {
+            boolean targetEnabled) {
         var eventType = targetEnabled
                 ? SecurityEventModels.EventType.ACCOUNT_ENABLED
                 : SecurityEventModels.EventType.ACCOUNT_DISABLED;
-        return recordTransition(session, realm, config, subject, eventType, targetEnabled, requireExistingState);
+        return recordTransition(session, realm, config, subject, eventType, targetEnabled, null);
     }
 
     SecurityEventModels.RecordedEvent recordAccountDeleted(
@@ -49,7 +59,7 @@ final class SecurityEventStore {
             RealmModel realm,
             SecurityEventConfig.RealmConfig config,
             String subject) {
-        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.ACCOUNT_DELETED, false, false);
+        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.ACCOUNT_DELETED, false, null);
     }
 
     SecurityEventModels.RecordedEvent recordSessionsRevoked(
@@ -58,16 +68,69 @@ final class SecurityEventStore {
             SecurityEventConfig.RealmConfig config,
             String subject,
             boolean currentUserEnabled) {
-        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, false);
+        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null);
     }
 
-    SecurityEventModels.RecordedEvent recordAuthorizationRevoked(
+    /**
+     * Durable, idempotent subject-level AUTHORIZATION_REVOKED recording.
+     * Lock order is strictly {@code cn:sec-op:*} -> {@code cn:sec-state:*} (acyclic DAG with normal events).
+     */
+    AuthorizationRevokedResult recordAuthorizationRevoked(
             KeycloakSession session,
             RealmModel realm,
             SecurityEventConfig.RealmConfig config,
+            String callerClientId,
             String subject,
-            boolean currentUserEnabled) {
-        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.AUTHORIZATION_REVOKED, currentUserEnabled, false);
+            String operationId,
+            Boolean currentUserEnabled) {
+        EntityManager em = entityManager(session);
+        String realmId = realm.getId();
+        String opKey = operationKey(realmId, callerClientId, operationId);
+        lockAdvisoryKey(em, "cn:sec-op:" + realmId + ":" + callerClientId + ":" + operationId);
+
+        SecurityEventOutboxEntity existingOp = findByOperationKey(em, opKey);
+        if (existingOp != null) {
+            if (!Objects.equals(existingOp.getSubject(), subject)) {
+                return new AuthorizationRevokedResult(AuthorizationRevokedStatus.OPERATION_CONFLICT, null);
+            }
+            int deliveryCount = countDeliveries(em, existingOp.getEventId());
+            return new AuthorizationRevokedResult(
+                    AuthorizationRevokedStatus.IDEMPOTENT_REPLAY,
+                    new SecurityEventModels.RecordedEvent(
+                            existingOp.getEventId(),
+                            existingOp.getRealmId(),
+                            existingOp.getSourceRef(),
+                            existingOp.getSubject(),
+                            SecurityEventModels.EventType.valueOf(existingOp.getEventType()),
+                            SecurityEventModels.AccountStatus.valueOf(existingOp.getAccountStatus()),
+                            existingOp.getStateVersion(),
+                            existingOp.getRevocationVersion(),
+                            existingOp.getRevokedThroughSec(),
+                            existingOp.getOccurredAtSec(),
+                            deliveryCount,
+                            true));
+        }
+
+        lockSubjectState(em, realmId, subject);
+        var stateId = new SubjectSecurityStateId(realmId, subject);
+        SubjectSecurityStateEntity state = em.find(SubjectSecurityStateEntity.class, stateId, LockModeType.PESSIMISTIC_WRITE);
+        if (state != null) {
+            em.refresh(state);
+            if (SecurityEventModels.AccountStatus.DELETED.name().equals(state.getAccountStatus())) {
+                return new AuthorizationRevokedResult(AuthorizationRevokedStatus.ACCOUNT_DELETED, null);
+            }
+        }
+        if (currentUserEnabled == null) {
+            return new AuthorizationRevokedResult(AuthorizationRevokedStatus.ACCOUNT_UNAVAILABLE, null);
+        }
+
+        var recorded = recordTransitionLocked(
+                session, em, realmId, config, subject, state,
+                SecurityEventModels.EventType.AUTHORIZATION_REVOKED, currentUserEnabled, opKey);
+        if (recorded == null) {
+            return new AuthorizationRevokedResult(AuthorizationRevokedStatus.ACCOUNT_DELETED, null);
+        }
+        return new AuthorizationRevokedResult(AuthorizationRevokedStatus.RECORDED, recorded);
     }
 
     private SecurityEventModels.RecordedEvent recordTransition(
@@ -77,7 +140,7 @@ final class SecurityEventStore {
             String subject,
             SecurityEventModels.EventType eventType,
             boolean currentUserEnabled,
-            boolean requireExistingState) {
+            String operationKey) {
         EntityManager em = entityManager(session);
         String realmId = realm.getId();
         lockSubjectState(em, realmId, subject);
@@ -87,10 +150,19 @@ final class SecurityEventStore {
         if (state != null) {
             em.refresh(state);
         }
-        if (state == null && requireExistingState) {
-            return null;
-        }
+        return recordTransitionLocked(session, em, realmId, config, subject, state, eventType, currentUserEnabled, operationKey);
+    }
 
+    private SecurityEventModels.RecordedEvent recordTransitionLocked(
+            KeycloakSession session,
+            EntityManager em,
+            String realmId,
+            SecurityEventConfig.RealmConfig config,
+            String subject,
+            SubjectSecurityStateEntity state,
+            SecurityEventModels.EventType eventType,
+            boolean currentUserEnabled,
+            String operationKey) {
         SecurityEventModels.AccountStatus currentStatus =
                 state == null ? null : SecurityEventModels.AccountStatus.valueOf(state.getAccountStatus());
         long currentStateVersion = state == null ? 0L : state.getStateVersion();
@@ -110,18 +182,12 @@ final class SecurityEventStore {
 
         switch (eventType) {
             case ACCOUNT_DISABLED -> {
-                if (currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
-                    return null;
-                }
                 nextStatus = SecurityEventModels.AccountStatus.DISABLED;
                 nextStateVersion = currentStateVersion + 1L;
                 nextRevocationVersion = currentRevocationVersion + 1L;
                 nextRevokedThrough = monotonicTimestamp(currentRevokedThrough, occurredAtSec);
             }
             case ACCOUNT_ENABLED -> {
-                if (currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
-                    return null;
-                }
                 nextStatus = SecurityEventModels.AccountStatus.ENABLED;
                 nextStateVersion = currentStateVersion + 1L;
                 // Preserve cumulative revocation boundary on re-enable (never resurrect old sessions).
@@ -169,6 +235,7 @@ final class SecurityEventStore {
         outbox.setEventId(eventId);
         outbox.setRealmId(realmId);
         outbox.setSourceRef(config.sourceRef());
+        outbox.setIssuer(config.issuer());
         outbox.setSubject(subject);
         outbox.setEventType(eventType.name());
         outbox.setOccurredAtSec(occurredAtSec);
@@ -176,6 +243,7 @@ final class SecurityEventStore {
         outbox.setStateVersion(nextStateVersion);
         outbox.setRevocationVersion(nextRevocationVersion);
         outbox.setRevokedThroughSec(nextRevokedThrough);
+        outbox.setOperationKey(operationKey);
         outbox.setCreatedAt(occurredAtSec);
         em.persist(outbox);
 
@@ -190,6 +258,7 @@ final class SecurityEventStore {
             delivery.setAttemptCount(0);
             delivery.setNextAttemptAt(occurredAtSec);
             delivery.setLockedUntil(null);
+            delivery.setLeaseToken(null);
             em.persist(delivery);
         }
         em.flush();
@@ -199,7 +268,7 @@ final class SecurityEventStore {
         return new SecurityEventModels.RecordedEvent(
                 eventId, realmId, config.sourceRef(), subject, eventType, nextStatus,
                 nextStateVersion, nextRevocationVersion, nextRevokedThrough, occurredAtSec,
-                config.targets().size());
+                config.targets().size(), false);
     }
 
     SecurityEventModels.DeliverySnapshot findDelivery(KeycloakSession session, String realmId, String deliveryId) {
@@ -211,8 +280,9 @@ final class SecurityEventStore {
         return toSnapshot(delivery, outbox);
     }
 
-    ReplayOutcome replayDelivery(KeycloakSession session, String realmId, String deliveryId) {
+    ReplayOutcome replayDelivery(KeycloakSession session, RealmModel realm, SecurityEventConfig config, String deliveryId) {
         EntityManager em = entityManager(session);
+        String realmId = realm.getId();
         SecurityEventDeliveryEntity delivery = em.find(SecurityEventDeliveryEntity.class, deliveryId, LockModeType.PESSIMISTIC_WRITE);
         if (delivery == null) return ReplayOutcome.NOT_FOUND;
         em.refresh(delivery);
@@ -221,11 +291,27 @@ final class SecurityEventStore {
         if (SecurityEventModels.DeliveryStatus.DELIVERED.name().equals(delivery.getStatus())) {
             return ReplayOutcome.ALREADY_DELIVERED;
         }
+        // Apply updated transport routing if ops fixed the target's endpointUrl / audienceOrigin in live config,
+        // without altering committed business claims (eventId, sourceRef, targetSchoolId, versions, timestamps).
+        if (config != null && config.isTargetsConfigured()) {
+            try {
+                var liveRealmCfg = config.load().forSourceOrRealm(outbox.getSourceRef(), realm.getName(), realmId);
+                var liveTarget = liveRealmCfg == null ? null : liveRealmCfg.targetById(delivery.getTargetId());
+                if (liveTarget != null) {
+                    delivery.setEndpointUrl(liveTarget.endpointUrl());
+                    delivery.setAudienceOrigin(liveTarget.audienceOrigin());
+                }
+            } catch (RuntimeException ignored) {
+                // Keep persisted routing if live config reload is currently unavailable.
+            }
+        }
         long nowSec = clock.instant().getEpochSecond();
         delivery.setStatus(SecurityEventModels.DeliveryStatus.RETRYING.name());
         delivery.setAttemptCount(0);
         delivery.setNextAttemptAt(nowSec);
         delivery.setLockedUntil(null);
+        // Clearing leaseToken invalidates any in-flight claim even within the same second.
+        delivery.setLeaseToken(null);
         em.flush();
         enlistPostCommitWakeup(session);
         return ReplayOutcome.REPLAYED;
@@ -247,13 +333,40 @@ final class SecurityEventStore {
         });
     }
 
+    private static SecurityEventOutboxEntity findByOperationKey(EntityManager em, String opKey) {
+        List<SecurityEventOutboxEntity> rows = em.createQuery(
+                "select o from SecurityEventOutboxEntity o where o.operationKey = :opKey",
+                SecurityEventOutboxEntity.class)
+                .setParameter("opKey", opKey)
+                .setMaxResults(1)
+                .getResultList();
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    private static int countDeliveries(EntityManager em, String eventId) {
+        Long count = em.createQuery(
+                "select count(d.deliveryId) from SecurityEventDeliveryEntity d where d.eventId = :eventId",
+                Long.class)
+                .setParameter("eventId", eventId)
+                .getSingleResult();
+        return count == null ? 0 : count.intValue();
+    }
+
+    static String operationKey(String realmId, String callerClientId, String operationId) {
+        return Crypto.sha256(realmId + "\n" + callerClientId + "\n" + operationId);
+    }
+
     static void lockSubjectState(EntityManager em, String realmId, String subject) {
+        lockAdvisoryKey(em, "cn:sec-state:" + realmId + ":" + subject);
+    }
+
+    private static void lockAdvisoryKey(EntityManager em, String lockKey) {
         var emf = em.getEntityManagerFactory();
         if (emf != null) {
             var sfi = emf.unwrap(SessionFactoryImplementor.class);
             if (sfi != null && sfi.getJdbcServices().getDialect() instanceof PostgreSQLDialect) {
                 em.createNativeQuery("select 1 from pg_advisory_xact_lock(hashtextextended(:lockKey, 0))", Integer.class)
-                        .setParameter("lockKey", "cn:sec-state:" + realmId + ":" + subject)
+                        .setParameter("lockKey", lockKey)
                         .getSingleResult();
             }
         }

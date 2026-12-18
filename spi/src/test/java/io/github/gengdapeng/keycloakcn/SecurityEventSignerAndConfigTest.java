@@ -4,19 +4,29 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.spec.ECFieldFp;
 import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.ECPrivateKeySpec;
+import java.security.spec.EllipticCurve;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -29,6 +39,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 class SecurityEventSignerAndConfigTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Base64.Decoder B64URL = Base64.getUrlDecoder();
+    private static final Set<PosixFilePermission> MODE_0600 =
+            EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+    private static final Set<PosixFilePermission> MODE_0400 =
+            EnumSet.of(PosixFilePermission.OWNER_READ);
+    private static final Set<PosixFilePermission> MODE_0644 =
+            EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ);
     private static final Set<String> EXPECTED_HEADER_KEYS = Set.of("alg", "kid", "typ");
     private static final Set<String> EXPECTED_CLAIM_KEYS = Set.of(
             "iss", "aud", "iat", "exp", "jti",
@@ -45,12 +62,11 @@ class SecurityEventSignerAndConfigTest {
         assertFalse(config.isTargetsConfigured());
         assertFalse(config.isSigningKeyConfigured());
         assertEquals(SecurityEventConfig.DEFAULT_POLL_INTERVAL_MS, config.pollIntervalMs());
-        assertEquals(SecurityEventConfig.DEFAULT_TOKEN_TTL_SECONDS, config.tokenTtlSeconds());
         assertEquals(SecurityEventConfig.Snapshot.EMPTY, config.load());
     }
 
     @Test
-    void configValidatesStrictSchemaAndHotReloads() throws Exception {
+    void configValidatesStrictSchemaProtectedModeAndHotReloads() throws Exception {
         Path file = tempDir.resolve("targets.json");
         String initial = """
                 {
@@ -77,12 +93,25 @@ class SecurityEventSignerAndConfigTest {
                 }
                 """;
         Files.writeString(file, initial, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(file, MODE_0644);
 
         var env = new HashMap<String, String>();
         env.put(SecurityEventConfig.ENV_TARGETS_FILE, file.toString());
         var config = new SecurityEventConfig(env::get);
+
+        // RR-011: world/group readable file must be rejected
+        assertThrows(IllegalStateException.class, config::load);
+
+        // Symlink to 0600 file must also be rejected
+        Files.setPosixFilePermissions(file, MODE_0600);
+        Path symlink = tempDir.resolve("targets-link.json");
+        Files.createSymbolicLink(symlink, file);
+        var symlinkConfig = new SecurityEventConfig(Map.of(SecurityEventConfig.ENV_TARGETS_FILE, symlink.toString())::get);
+        assertThrows(IllegalStateException.class, symlinkConfig::load);
+
+        // 0600 regular file loads cleanly
         var snap = config.load();
-        var realmCfg = snap.forRealmOrSource("jwxt-local", "id-1", null);
+        var realmCfg = snap.forSourceOrRealm(null, "jwxt-local", "id-1");
         assertNotNull(realmCfg);
         assertEquals("kc-central-main", realmCfg.sourceRef());
         assertEquals("https://idp.eduphic.cn/realms/jwxt-local", realmCfg.issuer());
@@ -90,7 +119,7 @@ class SecurityEventSignerAndConfigTest {
         assertEquals("https://platform.eduphic.cn", realmCfg.targets().get(0).audienceOrigin());
         assertEquals("https://platform.eduphic.cn/api/v1/auth/security-events", realmCfg.targets().get(0).audience());
 
-        // Hot-reload after adding a second school target
+        // Hot-reload after adding a second school target with 0400 read-only permissions
         String updated = """
                 {
                   "version": 1,
@@ -121,12 +150,20 @@ class SecurityEventSignerAndConfigTest {
                 }
                 """;
         Files.writeString(file, updated, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(file, MODE_0400);
         Files.setLastModifiedTime(file, FileTime.from(Instant.now().plusSeconds(5)));
-        assertEquals(3, config.load().forRealmOrSource("jwxt-local", null, null).targets().size());
+        assertEquals(3, config.load().forSourceOrRealm(null, "jwxt-local", null).targets().size());
+        Files.setPosixFilePermissions(file, MODE_0600);
     }
 
     @Test
-    void configRejectsMalformedTargetsAndInsecureProductionUrls() {
+    void configRejectsMalformedTargetsMissingPlatformAndInsecureProductionUrls() {
+        // RR-010: Missing PLATFORM target must be rejected
+        assertThrows(IllegalArgumentException.class, () -> SecurityEventConfig.parse("""
+                {"version":1,"realms":[{"realm":"r","sourceRef":"s","issuer":"https://idp.test/realms/r",
+                "targets":[{"targetId":"org_0123456789abcdef01234567","endpointUrl":"https://s.test/e","audienceOrigin":"https://s.test"}]}]}
+                """, false));
+
         // Non-https issuer must ALWAYS fail even if allowInsecureHttp=true
         assertThrows(IllegalArgumentException.class, () -> SecurityEventConfig.parse("""
                 {"version":1,"realms":[{"realm":"r","sourceRef":"s","issuer":"http://idp.test/realms/r",
@@ -142,7 +179,8 @@ class SecurityEventSignerAndConfigTest {
         // Invalid targetId
         assertThrows(IllegalArgumentException.class, () -> SecurityEventConfig.parse("""
                 {"version":1,"realms":[{"realm":"r","sourceRef":"s","issuer":"https://idp.test/realms/r",
-                "targets":[{"targetId":"school-bad","endpointUrl":"https://p.test/e","audienceOrigin":"https://p.test"}]}]}
+                "targets":[{"targetId":"PLATFORM","endpointUrl":"https://p.test/e","audienceOrigin":"https://p.test"},
+                {"targetId":"school-bad","endpointUrl":"https://s.test/e","audienceOrigin":"https://s.test"}]}]}
                 """, false));
 
         // Path in audienceOrigin
@@ -160,11 +198,9 @@ class SecurityEventSignerAndConfigTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"EdDSA", "RS256", "ES256", "PS256"})
-    void signsAndVerifiesAllFourAlgorithmsWithExactContractClaims(String alg) throws Exception {
+    void signsAndVerifiesAllFourAlgorithmsWithFixed300sTtlAndExactContractClaims(String alg) throws Exception {
         KeyPair kp = generateKeyPair(alg);
-        String keyJson = keyFileJson("kid-" + alg, alg, kp);
-        Path keyFile = tempDir.resolve("key-" + alg + ".json");
-        Files.writeString(keyFile, keyJson, StandardCharsets.UTF_8);
+        Path keyFile = writeProtectedFile(tempDir.resolve("key-" + alg + ".json"), keyFileJson("kid-" + alg, alg, kp));
 
         var signer = new SecurityEventSigner(Map.of(SecurityEventConfig.ENV_SIGNING_KEY_FILE, keyFile.toString())::get);
         Instant now = Instant.parse("2026-12-18T10:00:00Z");
@@ -182,8 +218,8 @@ class SecurityEventSignerAndConfigTest {
                 1L,
                 Instant.parse("2026-12-18T09:59:50Z").getEpochSecond());
 
-        var token1 = signer.sign(disabledInput, now, 300);
-        var token2 = signer.sign(disabledInput, now.plusSeconds(360), 300);
+        var token1 = signer.sign(disabledInput, now);
+        var token2 = signer.sign(disabledInput, now.plusSeconds(360));
         assertNotEquals(token1.jti(), token2.jti(), "Every signing attempt must generate a fresh jti");
         assertNotEquals(token1.compactJws(), token2.compactJws());
         assertEquals(now.getEpochSecond(), token1.iat());
@@ -229,7 +265,7 @@ class SecurityEventSignerAndConfigTest {
                 SecurityEventModels.AccountStatus.ENABLED,
                 0L,
                 null);
-        var enabledToken = signer.sign(enabledInput, now, 300);
+        var enabledToken = signer.sign(enabledInput, now);
         verifyJws(enabledToken.compactJws(), alg, kp.getPublic());
         JsonNode enabledClaims = MAPPER.readTree(B64URL.decode(enabledToken.compactJws().split("\\.")[1]));
         assertEquals(EXPECTED_CLAIM_KEYS, fieldNames(enabledClaims));
@@ -239,11 +275,12 @@ class SecurityEventSignerAndConfigTest {
     }
 
     @Test
-    void signerHotReloadsRotatedKeyAndRejectsMismatchedKey() throws Exception {
+    void signerEnforcesProtectedPermissionsHotRotatesAndRejectsNonP256EcCurve() throws Exception {
         KeyPair kp1 = generateKeyPair("EdDSA");
         KeyPair kp2 = generateKeyPair("EdDSA");
         Path keyFile = tempDir.resolve("signing.json");
         Files.writeString(keyFile, keyFileJson("kid-v1", "EdDSA", kp1), StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(keyFile, MODE_0644);
 
         var signer = new SecurityEventSigner(Map.of(SecurityEventConfig.ENV_SIGNING_KEY_FILE, keyFile.toString())::get);
         var input = new SecurityEventSigner.SigningInput(
@@ -260,22 +297,50 @@ class SecurityEventSignerAndConfigTest {
                 1L,
                 1_797_000_000L);
 
-        var t1 = signer.sign(input, Instant.ofEpochSecond(1_797_000_000L), 300);
+        // RR-011: world-readable signing key file must fail closed
+        assertThrows(IllegalStateException.class, () -> signer.sign(input, Instant.ofEpochSecond(1_797_000_000L)));
+
+        Files.setPosixFilePermissions(keyFile, MODE_0600);
+        var t1 = signer.sign(input, Instant.ofEpochSecond(1_797_000_000L));
         assertEquals("kid-v1", t1.kid());
         verifyJws(t1.compactJws(), "EdDSA", kp1.getPublic());
 
-        // Rotate key on disk
+        // Rotate key on disk with 0400 permissions
         Files.writeString(keyFile, keyFileJson("kid-v2", "EdDSA", kp2), StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(keyFile, MODE_0400);
         Files.setLastModifiedTime(keyFile, FileTime.from(Instant.now().plusSeconds(5)));
 
-        var t2 = signer.sign(input, Instant.ofEpochSecond(1_797_000_010L), 300);
+        var t2 = signer.sign(input, Instant.ofEpochSecond(1_797_000_010L));
         assertEquals("kid-v2", t2.kid());
         verifyJws(t2.compactJws(), "EdDSA", kp2.getPublic());
+        Files.setPosixFilePermissions(keyFile, MODE_0600);
 
         // Algorithm mismatch must fail
         KeyPair rsa = generateKeyPair("RS256");
         assertThrows(IllegalArgumentException.class,
                 () -> SecurityEventSigner.parseKeyFile(keyFileJson("kid-bad", "EdDSA", rsa)));
+
+        // RR-016: 256-bit non-P-256 curve (secp256k1) MUST be rejected at key-load time for ES256
+        ECParameterSpec secp256k1 = new ECParameterSpec(
+                new EllipticCurve(
+                        new ECFieldFp(new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)),
+                        BigInteger.ZERO,
+                        BigInteger.valueOf(7)),
+                new ECPoint(
+                        new BigInteger("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16),
+                        new BigInteger("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16)),
+                new BigInteger("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16),
+                1);
+        PrivateKey nonP256Key = KeyFactory.getInstance("EC")
+                .generatePrivate(new ECPrivateKeySpec(BigInteger.valueOf(123456789L), secp256k1));
+        assertThrows(IllegalArgumentException.class,
+                () -> SecurityEventSigner.parseKeyFile(keyFileJson("kid-k1", "ES256", nonP256Key)));
+    }
+
+    static Path writeProtectedFile(Path path, String content) throws Exception {
+        Files.writeString(path, content, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(path, MODE_0600);
+        return path;
     }
 
     static KeyPair generateKeyPair(String alg) throws Exception {
@@ -296,8 +361,12 @@ class SecurityEventSignerAndConfigTest {
     }
 
     static String keyFileJson(String kid, String alg, KeyPair kp) throws Exception {
+        return keyFileJson(kid, alg, kp.getPrivate());
+    }
+
+    static String keyFileJson(String kid, String alg, PrivateKey privateKey) throws Exception {
         String pem = "-----BEGIN PRIVATE KEY-----\n"
-                + Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(kp.getPrivate().getEncoded())
+                + Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(privateKey.getEncoded())
                 + "\n-----END PRIVATE KEY-----";
         return MAPPER.writeValueAsString(Map.of(
                 "version", 1,

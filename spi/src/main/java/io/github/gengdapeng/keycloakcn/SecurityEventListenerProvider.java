@@ -1,17 +1,22 @@
 package io.github.gengdapeng.keycloakcn;
 
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityTransaction;
 import java.time.Clock;
 import java.util.Map;
 import org.jboss.logging.Logger;
 import org.keycloak.Config;
+import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.events.Event;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventListenerProviderFactory;
 import org.keycloak.events.admin.AdminEvent;
 import org.keycloak.events.admin.OperationType;
 import org.keycloak.events.admin.ResourceType;
+import org.keycloak.models.AbstractKeycloakTransaction;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.models.ModelException;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.utils.KeycloakModelUtils;
@@ -74,45 +79,51 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
         if (segments.length < 2 || !"users".equals(segments[0]) || segments[1].isBlank()) return;
         String userId = segments[1];
 
+        OperationType op = adminEvent.getOperationType();
+        boolean isEnabledFlipCandidate = op == OperationType.UPDATE && segments.length == 2
+                && hasAuthoritativeEnabledFlip(adminEvent.getDetails());
+        boolean isSessionRevokeAction = op == OperationType.ACTION && segments.length == 3
+                && ("logout".equals(segments[2]) || "reset-password".equals(segments[2]));
+        if (!isEnabledFlipCandidate && !isSessionRevokeAction) {
+            return;
+        }
+
         RealmModel realm = session.realms().getRealm(adminEvent.getRealmId());
         if (realm == null) return;
-        SecurityEventConfig.RealmConfig realmCfg = config.forRealm(realm);
-        if (realmCfg == null) return;
 
         try {
-            OperationType op = adminEvent.getOperationType();
-            if (op == OperationType.UPDATE && segments.length == 2) {
+            // Config loading MUST stay inside the abort boundary so malformed/unreadable targets fail closed
+            // and never allow an authoritative disable/logout/reset-password to commit without an outbox event.
+            SecurityEventConfig.RealmConfig realmCfg = config.forRealm(realm);
+            if (realmCfg == null) return;
+
+            if (isEnabledFlipCandidate) {
                 handleAdminUserUpdate(realm, realmCfg, userId, adminEvent.getDetails());
-            } else if (op == OperationType.ACTION && segments.length == 3
-                    && ("logout".equals(segments[2]) || "reset-password".equals(segments[2]))) {
+            } else {
                 handleAdminUserSessionsRevoked(realm, realmCfg, userId);
             }
-            // OperationType.DELETE is handled canonically via UserModel.UserRemovedEvent (covers both Admin DELETE
-            // and self-service DELETE_ACCOUNT without emitting duplicates).
-            // Single-client consent revocations (users/{id}/consents/{clientId}) are intentionally ignored.
         } catch (RuntimeException e) {
-            markRollbackOnly(session);
+            abortActiveTransaction(session, "Security event capture failed for " + path, e);
             LOG.errorf(e, "cn_security_event_capture_failed realm=%s subject=%s op=%s path=%s",
-                    realm.getName(), userId, adminEvent.getOperationType(), path);
+                    realm.getName(), userId, op, path);
             throw e;
         }
+    }
+
+    private static boolean hasAuthoritativeEnabledFlip(Map<String, String> details) {
+        if (details == null || !details.containsKey("previous_enabled") || !details.containsKey("updated_enabled")) {
+            return false;
+        }
+        return Boolean.parseBoolean(details.get("previous_enabled"))
+                != Boolean.parseBoolean(details.get("updated_enabled"));
     }
 
     private void handleAdminUserUpdate(
             RealmModel realm, SecurityEventConfig.RealmConfig realmCfg, String userId, Map<String, String> details) {
         UserModel user = session.users().getUserById(realm, userId);
         if (user == null || user.isServiceAccount()) return;
-
-        if (details != null && details.containsKey("previous_enabled") && details.containsKey("updated_enabled")) {
-            boolean previousEnabled = Boolean.parseBoolean(details.get("previous_enabled"));
-            boolean updatedEnabled = Boolean.parseBoolean(details.get("updated_enabled"));
-            if (previousEnabled == updatedEnabled) return;
-            store.recordAccountStatusFlip(session, realm, realmCfg, userId, updatedEnabled, false);
-            return;
-        }
-        // Without explicit enabled-flip details, only record if an existing tracked state actually diverged.
-        // This ensures routine profile updates (name/email/attributes) never produce false-positive events.
-        store.recordAccountStatusFlip(session, realm, realmCfg, userId, user.isEnabled(), true);
+        boolean updatedEnabled = Boolean.parseBoolean(details.get("updated_enabled"));
+        store.recordAccountStatusFlip(session, realm, realmCfg, userId, updatedEnabled);
     }
 
     private void handleAdminUserSessionsRevoked(
@@ -129,21 +140,51 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
         UserModel user = removed.getUser();
         KeycloakSession activeSession = removed.getKeycloakSession();
         if (realm == null || user == null || activeSession == null || user.isServiceAccount()) return;
-        SecurityEventConfig.RealmConfig realmCfg = config.forRealm(realm);
-        if (realmCfg == null) return;
         try {
+            SecurityEventConfig.RealmConfig realmCfg = config.forRealm(realm);
+            if (realmCfg == null) return;
             store.recordAccountDeleted(activeSession, realm, realmCfg, user.getId());
         } catch (RuntimeException e) {
-            markRollbackOnly(activeSession);
+            abortActiveTransaction(activeSession, "Security event delete capture failed", e);
             LOG.errorf(e, "cn_security_event_delete_capture_failed realm=%s subject=%s", realm.getName(), user.getId());
             throw e;
         }
     }
 
-    private static void markRollbackOnly(KeycloakSession session) {
+    /**
+     * Forces both KeycloakTransactionManager and the underlying JPA EntityTransaction to abort on commit,
+     * because Keycloak 26.8.2's {@code DefaultKeycloakTransactionManager.commit()} does not check its own
+     * {@code rollback} flag when {@code UserResource.updateUser()} explicitly calls {@code commit()} after
+     * {@code AdminEventBuilder.send()} swallows listener exceptions.
+     */
+    static void abortActiveTransaction(KeycloakSession session, String reason, Throwable cause) {
+        if (session == null) return;
+        var jpa = session.getProvider(JpaConnectionProvider.class);
+        if (jpa != null) {
+            EntityManager em = jpa.getEntityManager();
+            if (em != null) {
+                try {
+                    EntityTransaction jpaTx = em.getTransaction();
+                    if (jpaTx != null && jpaTx.isActive()) {
+                        jpaTx.setRollbackOnly();
+                    }
+                } catch (RuntimeException ignored) {
+                    // Fallback enlisted abort transaction below still blocks explicit commit().
+                }
+            }
+        }
         var tx = session.getTransactionManager();
         if (tx != null && tx.isActive()) {
             tx.setRollbackOnly();
+            tx.enlist(new AbstractKeycloakTransaction() {
+                @Override
+                protected void commitImpl() {
+                    throw new ModelException(reason, cause);
+                }
+
+                @Override
+                protected void rollbackImpl() {}
+            });
         }
     }
 
@@ -221,16 +262,8 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
             KeycloakModelUtils.runJobInTransaction(factory, session -> {
                 TimerProvider timer = session.getProvider(TimerProvider.class);
                 if (timer != null) {
-                    timer.schedule(
-                            () -> {
-                                try {
-                                    dispatcher.drainOnce(factory);
-                                } catch (RuntimeException e) {
-                                    LOG.errorf(e, "cn_security_event_poller_tick_failed");
-                                }
-                            },
-                            intervalMs,
-                            TIMER_TASK_NAME);
+                    // Submit non-blocking wakeup so Keycloak's shared java.util.Timer thread never runs HTTP I/O.
+                    timer.schedule(dispatcher::wakeUp, intervalMs, TIMER_TASK_NAME);
                     LOG.infof("cn_security_event_poller_scheduled intervalMs=%d", intervalMs);
                 }
             });

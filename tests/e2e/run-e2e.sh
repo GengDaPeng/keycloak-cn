@@ -13,6 +13,8 @@ keycloak="$prefix-keycloak"
 mock="$prefix-mock"
 wire="$prefix-wire"
 gateway="$prefix-gateway"
+secvol="$prefix-sec"
+secvol_bad="$prefix-sec-bad"
 mkdir -p "$artifacts/screenshots"
 printf 'E2E evidence: %s\n' "$artifacts"
 
@@ -30,6 +32,11 @@ cleanup() {
   for container in "$keycloak" "$gateway" "$mock" "$db" "$wire"; do
     if docker container inspect "$container" >/dev/null 2>&1; then
       docker rm -fv "$container" >/dev/null || result=1
+    fi
+  done
+  for vol in "$secvol" "$secvol_bad"; do
+    if docker volume inspect "$vol" >/dev/null 2>&1; then
+      docker volume rm -f "$vol" >/dev/null || result=1
     fi
   done
   if docker network inspect "$network" >/dev/null 2>&1; then
@@ -149,21 +156,29 @@ wait_until 30 curl -fsS --max-time 4 "$E2E_ORIGIN/mock/ready"
 python3 "$here/fixture.py" "$artifacts/cn-example-realm.json"
 chmod a+r "$artifacts/cn-example-realm.json"
 
-# Generate ephemeral Ed25519 signing key and targets manifest for security event outbox E2E (cleaned up on EXIT).
+# Stage protected owner-only (0400, uid 1000) signing key and targets files inside an isolated Docker volume
+# so no world-readable secret file is ever created on host or inside Keycloak container (RR-011).
 openssl genpkey -algorithm ED25519 -out "$artifacts/secevent-priv.pem" 2>/dev/null
+chmod 0600 "$artifacts/secevent-priv.pem"
 openssl pkey -in "$artifacts/secevent-priv.pem" -pubout -out "$artifacts/secevent-pub.pem" 2>/dev/null
-python3 - "$artifacts" <<'PYTHON'
-import json, sys
+chmod a+r "$artifacts/secevent-pub.pem"
+export E2E_SECEVENT_PUBKEY_PATH="$artifacts/secevent-pub.pem"
+
+docker volume create "$secvol" >/dev/null
+docker run --rm --network none -i -v "$secvol:/sec" python:3.12-slim python -c '
+import json, os, sys
 from pathlib import Path
-root = Path(sys.argv[1])
-priv_pem = (root / "secevent-priv.pem").read_text(encoding="utf-8")
-(root / "security-event-signing-key.json").write_text(json.dumps({
+priv_pem = sys.stdin.read()
+sec = Path("/sec")
+key_file = sec / "signing-key.json"
+targets_file = sec / "targets.json"
+key_file.write_text(json.dumps({
     "version": 1,
     "kid": "e2e-secevent-1",
     "alg": "EdDSA",
     "privateKeyPem": priv_pem,
 }), encoding="utf-8")
-(root / "security-event-targets.json").write_text(json.dumps({
+targets_file.write_text(json.dumps({
     "version": 1,
     "realms": [{
         "realm": "cn-example",
@@ -183,9 +198,21 @@ priv_pem = (root / "secevent-priv.pem").read_text(encoding="utf-8")
         ],
     }],
 }), encoding="utf-8")
-PYTHON
-chmod a+r "$artifacts/security-event-signing-key.json" "$artifacts/security-event-targets.json" "$artifacts/secevent-pub.pem"
-export E2E_SECEVENT_PUBKEY_PATH="$artifacts/secevent-pub.pem"
+for path in (key_file, targets_file):
+    os.chown(path, 1000, 1000)
+    os.chmod(path, 0o400)
+' < "$artifacts/secevent-priv.pem"
+rm -f "$artifacts/secevent-priv.pem"
+
+docker volume create "$secvol_bad" >/dev/null
+docker run --rm --network none -v "$secvol_bad:/sec" python:3.12-slim python -c '
+import os
+from pathlib import Path
+p = Path("/sec/targets-bad.json")
+p.write_text("{not valid json", encoding="utf-8")
+os.chown(p, 1000, 1000)
+os.chmod(p, 0o400)
+'
 start_server() {
   docker run -d --name "$keycloak" --network "container:$wire" \
     -e KC_DB_URL=jdbc:postgresql://postgres:5432/keycloak -e KC_DB_USERNAME=keycloak \
@@ -210,11 +237,10 @@ docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
 # Keycloak augments this disposable container to discover the newly mounted service implementation.
 start_server -e KC_DB_POOL_INITIAL_SIZE=4 -e KC_DB_POOL_MIN_SIZE=4 -e KC_DB_POOL_MAX_SIZE=4 \
-  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-security-event-targets.json \
-  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/opt/keycloak/conf/cn-security-event-signing-key.json \
+  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-sec/targets.json \
+  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/opt/keycloak/conf/cn-sec/signing-key.json \
   -e KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS=1000 \
-  -v "$artifacts/security-event-targets.json:/opt/keycloak/conf/cn-security-event-targets.json:ro" \
-  -v "$artifacts/security-event-signing-key.json:/opt/keycloak/conf/cn-security-event-signing-key.json:ro" \
+  -v "$secvol:/opt/keycloak/conf/cn-sec:ro" \
   -v "$work/captcha-fixture.jar:/opt/keycloak/providers/captcha-fixture.jar:ro" \
   "$image" start --db=postgres --import-realm
 if [[ "$(docker exec "$keycloak" printenv LIQUIBASE_ANALYTICS_ENABLED)" != false ]]; then
@@ -233,40 +259,15 @@ ALTER TABLE user_attribute ADD CONSTRAINT e2e_reject_revision CHECK (user_id <> 
 SQL
 E2E_SCREENSHOT_DIR="$artifacts/screenshots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
 
-# Verify >300s offline backlog re-signing & recovery on sec-outbox-offline (while school-a is still 503).
-offline_row=""
-for ((i = 0; i < 15; i++)); do
-  offline_row=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
-    SELECT o.event_id || '|' || d.delivery_id FROM cn_security_event_delivery d
-    JOIN cn_security_event_outbox o ON o.event_id = d.event_id
-    JOIN user_entity u ON u.id = o.subject
-    WHERE u.username = 'sec-outbox-offline' AND d.target_id = 'org_000000000000000000000001' AND d.status IN ('RETRYING', 'DEGRADED_RETRYING')
-    LIMIT 1
-  ")
-  [[ -n "$offline_row" ]] && break
-  sleep 1
-done
-[[ -n "$offline_row" ]]
-offline_event_id="${offline_row%%|*}"
-offline_dlv_id="${offline_row##*|}"
-sleep 2
-docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -v event_id="$offline_event_id" -U keycloak -d keycloak <<'SQL'
-UPDATE cn_security_event_outbox
-   SET occurred_at_sec = occurred_at_sec - 360,
-       revoked_through_sec = revoked_through_sec - 360,
-       created_at = created_at - 360
- WHERE event_id = :'event_id';
-SQL
-curl -fsS -X POST "$E2E_ORIGIN/mock/security-events-mode" \
-  -H "X-E2E-Fixture: $E2E_FIXTURE" -H "Content-Type: application/json" \
-  -d '{"target":"school-a","status":200}' >/dev/null
-docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -v dlv_id="$offline_dlv_id" -U keycloak -d keycloak <<'SQL'
-UPDATE cn_security_event_delivery
-   SET next_attempt_at = extract(epoch from now())::bigint - 1,
-       locked_until = NULL
- WHERE delivery_id = :'dlv_id';
-SQL
-node "$runner/browser.mjs" --verify-offline-recovery "$offline_event_id" "$offline_dlv_id" | tee -a "$artifacts/browser.log"
+# Verify real wall-clock >300s offline delivery reached DELIVERED in PostgreSQL with receiver_audit_ref (zero DB tampering).
+offline_delivered=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+  SELECT count(*) FROM cn_security_event_delivery d
+  JOIN cn_security_event_outbox o ON o.event_id = d.event_id
+  JOIN user_entity u ON u.id = o.subject
+  WHERE u.username = 'sec-outbox-offline' AND d.target_id = 'org_000000000000000000000001'
+    AND d.status = 'DELIVERED' AND d.receiver_audit_ref IS NOT NULL
+")
+[[ "$offline_delivered" == 1 ]]
 
 # Verify QUARANTINED delivery inspection & manual replay on sec-outbox-quarantine (QUARANTINED never auto-retries).
 quarantine_dlv=""
@@ -297,6 +298,23 @@ rb_counts=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
 ")
 [[ "$rb_counts" == "0,0" ]]
 docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_sec_rollback"' >/dev/null
+docker exec "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -c "ALTER TABLE cn_security_event_outbox DROP CONSTRAINT e2e_reject_sec_rollback"
+
+# Verify RR-001 live: cold-start invalid KC_CN_SECURITY_EVENT_TARGETS_FILE aborts Admin user disable cleanly (pure app exception, no DB constraint).
+docker stop "$keycloak" >/dev/null
+docker rm -v "$keycloak" >/dev/null
+start_server -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-sec/targets-bad.json \
+  -v "$secvol_bad:/opt/keycloak/conf/cn-sec:ro" \
+  "$image" start --optimized
+node "$runner/browser.mjs" --verify-broken-config-abort | tee -a "$artifacts/browser.log"
+badcfg_state=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+  SELECT CASE WHEN u.enabled THEN 'true' ELSE 'false' END || ',' ||
+         (SELECT count(*) FROM cn_subject_security_state WHERE subject = u.id) || ',' ||
+         (SELECT count(*) FROM cn_security_event_outbox WHERE subject = u.id)
+  FROM user_entity u
+  WHERE u.username='sec-outbox-rollback' AND u.realm_id=(SELECT id FROM realm WHERE name='cn-example')
+")
+[[ "$badcfg_state" == "true,0,0" ]]
 
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")

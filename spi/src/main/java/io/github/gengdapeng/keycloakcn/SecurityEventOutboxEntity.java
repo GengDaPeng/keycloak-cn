@@ -18,6 +18,9 @@ public class SecurityEventOutboxEntity {
     @Column(name = "source_ref", length = 256, nullable = false)
     private String sourceRef;
 
+    @Column(name = "issuer", length = 512, nullable = false)
+    private String issuer;
+
     @Column(name = "subject", length = 255, nullable = false)
     private String subject;
 
@@ -39,6 +42,9 @@ public class SecurityEventOutboxEntity {
     @Column(name = "revoked_through_sec")
     private Long revokedThroughSec;
 
+    @Column(name = "operation_key", length = 128)
+    private String operationKey;
+
     @Column(name = "created_at", nullable = false)
     private long createdAt;
 
@@ -50,6 +56,8 @@ public class SecurityEventOutboxEntity {
     public void setRealmId(String realmId) { this.realmId = realmId; }
     public String getSourceRef() { return sourceRef; }
     public void setSourceRef(String sourceRef) { this.sourceRef = sourceRef; }
+    public String getIssuer() { return issuer; }
+    public void setIssuer(String issuer) { this.issuer = issuer; }
     public String getSubject() { return subject; }
     public void setSubject(String subject) { this.subject = subject; }
     public String getEventType() { return eventType; }
@@ -64,6 +72,8 @@ public class SecurityEventOutboxEntity {
     public void setRevocationVersion(long revocationVersion) { this.revocationVersion = revocationVersion; }
     public Long getRevokedThroughSec() { return revokedThroughSec; }
     public void setRevokedThroughSec(Long revokedThroughSec) { this.revokedThroughSec = revokedThroughSec; }
+    public String getOperationKey() { return operationKey; }
+    public void setOperationKey(String operationKey) { this.operationKey = operationKey; }
     public long getCreatedAt() { return createdAt; }
     public void setCreatedAt(long createdAt) { this.createdAt = createdAt; }
 }

@@ -1116,13 +1116,13 @@ class AccountSecurityResourceTest {
             assertEquals(Map.of("error", "not_found"), body(() -> api.securityEventDelivery("dlv_ffffffffffffffffffffffff"), 404));
             assertEquals(Map.of("error", "delivery_id_invalid"), body(() -> api.securityEventDelivery("bad"), 400));
 
-            when(mockStore.replayDelivery(session, "realm", deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.REPLAYED);
+            when(mockStore.replayDelivery(session, realm, mockCfg, deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.REPLAYED);
             assertEquals(Map.of("status", "REPLAY_SCHEDULED", "deliveryId", deliveryId),
                     body(() -> api.replaySecurityEventDelivery(deliveryId), 200));
-            when(mockStore.replayDelivery(session, "realm", deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.ALREADY_DELIVERED);
+            when(mockStore.replayDelivery(session, realm, mockCfg, deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.ALREADY_DELIVERED);
             assertEquals(Map.of("error", "already_delivered"), body(() -> api.replaySecurityEventDelivery(deliveryId), 409));
 
-            // Authorization revoked requires configured realm and non-service-account user
+            // Authorization revoked requires configured realm and handles RECORDED, IDEMPOTENT_REPLAY, OPERATION_CONFLICT, ACCOUNT_DELETED, ACCOUNT_UNAVAILABLE
             when(mockCfg.forRealm(realm)).thenReturn(null);
             assertEquals(Map.of("error", "unavailable"), body(() -> api.recordAuthorizationRevoked(
                     new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_auth_rev_01")), 503));
@@ -1130,16 +1130,41 @@ class AccountSecurityResourceTest {
             var realmCfg = new SecurityEventConfig.RealmConfig("realm", "kc-central-main", "https://idp.test/realms/r",
                     List.of(new SecurityEventConfig.Target("PLATFORM", "https://p.test/e", "https://p.test")));
             when(mockCfg.forRealm(realm)).thenReturn(realmCfg);
-            when(mockStore.recordAuthorizationRevoked(session, realm, realmCfg, SUBJECT, true)).thenReturn(
-                    new SecurityEventModels.RecordedEvent("evt_authrev0000000000000001", "realm", "kc-central-main",
-                            SUBJECT, SecurityEventModels.EventType.AUTHORIZATION_REVOKED,
-                            SecurityEventModels.AccountStatus.ENABLED, 1L, 1L, 1_797_000_000L, 1_797_000_000L, 1));
+            var recordedEv = new SecurityEventModels.RecordedEvent("evt_authrev0000000000000001", "realm", "kc-central-main",
+                    SUBJECT, SecurityEventModels.EventType.AUTHORIZATION_REVOKED,
+                    SecurityEventModels.AccountStatus.ENABLED, 1L, 1L, 1_797_000_000L, 1_797_000_000L, 1, false);
+            when(mockStore.recordAuthorizationRevoked(session, realm, realmCfg, "bff", SUBJECT, "op_auth_rev_02", Boolean.TRUE))
+                    .thenReturn(new SecurityEventStore.AuthorizationRevokedResult(
+                            SecurityEventStore.AuthorizationRevokedStatus.RECORDED, recordedEv));
             var recorded = body(() -> api.recordAuthorizationRevoked(
                     new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_auth_rev_02")), 200);
             assertEquals("RECORDED", recorded.get("status"));
             assertEquals("AUTHORIZATION_REVOKED", recorded.get("eventType"));
             assertEquals("1", recorded.get("stateVersion"));
             assertEquals("1", recorded.get("revocationVersion"));
+            assertEquals(false, recorded.get("idempotentReplay"));
+
+            // Operation conflict -> 409 operation_id_conflict
+            when(mockStore.recordAuthorizationRevoked(session, realm, realmCfg, "bff", SUBJECT, "op_auth_rev_dup", Boolean.TRUE))
+                    .thenReturn(new SecurityEventStore.AuthorizationRevokedResult(
+                            SecurityEventStore.AuthorizationRevokedStatus.OPERATION_CONFLICT, null));
+            assertEquals(Map.of("error", "operation_id_conflict"), body(() -> api.recordAuthorizationRevoked(
+                    new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_auth_rev_dup")), 409));
+
+            // Deleted user (no UserModel row, DELETED tombstone in store) -> 409 account_deleted (RR-013)
+            when(session.users().getUserById(realm, "deleted-sub")).thenReturn(null);
+            when(mockStore.recordAuthorizationRevoked(session, realm, realmCfg, "bff", "deleted-sub", "op_auth_rev_del", null))
+                    .thenReturn(new SecurityEventStore.AuthorizationRevokedResult(
+                            SecurityEventStore.AuthorizationRevokedStatus.ACCOUNT_DELETED, null));
+            assertEquals(Map.of("error", "account_deleted"), body(() -> api.recordAuthorizationRevoked(
+                    new AccountSecurityResource.AuthorizationRevokedInput("deleted-sub", "op_auth_rev_del")), 409));
+
+            // Unknown user (no UserModel row, no tombstone) -> 403 account_unavailable
+            when(mockStore.recordAuthorizationRevoked(session, realm, realmCfg, "bff", "missing-sub", "op_auth_rev_miss", null))
+                    .thenReturn(new SecurityEventStore.AuthorizationRevokedResult(
+                            SecurityEventStore.AuthorizationRevokedStatus.ACCOUNT_UNAVAILABLE, null));
+            assertEquals(Map.of("error", "account_unavailable"), body(() -> api.recordAuthorizationRevoked(
+                    new AccountSecurityResource.AuthorizationRevokedInput("missing-sub", "op_auth_rev_miss")), 403));
 
             // revoke-others and revoke-all must NEVER invoke SecurityEventStore
             when(session.sessions().getUserSessionsStream(realm, user)).thenAnswer(inv -> Stream.empty());
@@ -1149,7 +1174,7 @@ class AccountSecurityResourceTest {
             body(() -> api.revokeAllSessions(new AccountSecurityResource.RevokeSessionsInput(
                     SUBJECT, "APP", LOGIN_REF, "op_rev_noevt_2", null, null)), 200);
             verify(mockStore, never()).recordSessionsRevoked(any(), any(), any(), any(), anyBoolean());
-            verify(mockStore, never()).recordAccountStatusFlip(any(), any(), any(), any(), anyBoolean(), anyBoolean());
+            verify(mockStore, never()).recordAccountStatusFlip(any(), any(), any(), any(), anyBoolean());
             verify(mockStore, never()).recordAccountDeleted(any(), any(), any(), any());
         } finally {
             SecurityEventListenerProvider.setSharedForTest(prevCfg, prevStore);

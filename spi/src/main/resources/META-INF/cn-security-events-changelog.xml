@@ -39,6 +39,9 @@
       <column name="source_ref" type="VARCHAR(256)">
         <constraints nullable="false"/>
       </column>
+      <column name="issuer" type="VARCHAR(512)">
+        <constraints nullable="false"/>
+      </column>
       <column name="subject" type="VARCHAR(255)">
         <constraints nullable="false"/>
       </column>
@@ -58,10 +61,14 @@
         <constraints nullable="false"/>
       </column>
       <column name="revoked_through_sec" type="BIGINT"/>
+      <column name="operation_key" type="VARCHAR(128)"/>
       <column name="created_at" type="BIGINT">
         <constraints nullable="false"/>
       </column>
     </createTable>
+    <addUniqueConstraint tableName="cn_security_event_outbox"
+                         columnNames="operation_key"
+                         constraintName="uk_cn_sec_outbox_op_key"/>
     <createIndex tableName="cn_security_event_outbox" indexName="idx_cn_sec_outbox_realm_subject">
       <column name="realm_id"/>
       <column name="subject"/>
@@ -94,6 +101,7 @@
       <column name="last_http_status" type="INTEGER"/>
       <column name="last_error_code" type="VARCHAR(128)"/>
       <column name="locked_until" type="BIGINT"/>
+      <column name="lease_token" type="VARCHAR(64)"/>
       <column name="delivered_at" type="BIGINT"/>
       <column name="receiver_audit_ref" type="VARCHAR(128)"/>
     </createTable>

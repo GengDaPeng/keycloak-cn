@@ -42,7 +42,8 @@ final class SecurityEventModels {
             long revocationVersion,
             Long revokedThroughSec,
             long occurredAtSec,
-            int deliveryCount) {}
+            int deliveryCount,
+            boolean idempotentReplay) {}
 
     record DeliverySnapshot(
             String deliveryId,

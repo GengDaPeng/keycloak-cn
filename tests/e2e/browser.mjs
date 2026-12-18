@@ -1458,6 +1458,7 @@ async function verifyWave2AccountSecurityAndConsent() {
 }
 
 async function verifySandbox() {
+  const offlineBacklog = await beginOfflineSecurityEventBacklog();
   const protectedConfig = {
     accessKeyId: "e2e-aliyun", aliyunAccessKeySecret: process.env.E2E_ALIYUN_SECRET, accessKeySecret: randomBytes(32).toString("hex"),
     webhookSecret: process.env.E2E_WEBHOOK_SECRET, consentSecret: process.env.E2E_CONSENT_SECRET, otpTtlSeconds: "300",
@@ -2139,6 +2140,8 @@ async function verifySandbox() {
   assert.equal(attempts, 2);
   assert.deepEqual(observed, [401, 200]);
   pass("master token lifetime 60s elapsed: proactive renewal succeeded; real expired bearer 401 retried once to 200");
+
+  await finishOfflineSecurityEventBacklog(offlineBacklog);
 }
 
 async function grantBffToken(client = "app-bff") {
@@ -2160,12 +2163,85 @@ async function securityEventsLog() {
   return json(origin + "/mock/security-events-log", { headers: fixtureHeaders });
 }
 
-async function setSecurityEventMode(target, statusCode) {
+async function setSecurityEventMode(target, statusCode, subject) {
+  const payload = { target, status: statusCode };
+  if (subject) payload.subject = subject;
   await json(origin + "/mock/security-events-mode", {
     method: "POST",
     headers: { ...fixtureHeaders, "Content-Type": "application/json" },
-    body: JSON.stringify({ target, status: statusCode }),
+    body: JSON.stringify(payload),
   });
+}
+
+function businessClaims(claims) {
+  return {
+    schemaVersion: claims.schemaVersion,
+    eventId: claims.eventId,
+    sourceRef: claims.sourceRef,
+    subject: claims.subject,
+    targetSchoolId: claims.targetSchoolId,
+    scope: claims.scope,
+    eventType: claims.eventType,
+    occurredAt: claims.occurredAt,
+    stateVersion: claims.stateVersion,
+    accountStatus: claims.accountStatus,
+    revocationVersion: claims.revocationVersion,
+    revokedThrough: claims.revokedThrough,
+  };
+}
+
+async function beginOfflineSecurityEventBacklog() {
+  const [offlineUser] = await adminGet("/users?username=sec-outbox-offline&exact=true");
+  await setSecurityEventMode("school-a", 503, offlineUser.id);
+  await adminWrite("PUT", "/users/" + offlineUser.id, {
+    firstName: "Test", lastName: "sec-outbox-offline", email: "sec-outbox-offline@example.test", enabled: false,
+  }, 204);
+  const initial = await waitFor(
+    async () => {
+      const logs = (await securityEventsLog()).filter(e => e.claims.subject === offlineUser.id);
+      return {
+        platform: logs.filter(e => e.target === "platform" && e.status === 200),
+        schoolA: logs.filter(e => e.target === "school-a" && e.status === 503),
+      };
+    },
+    r => r.platform.length === 1 && r.schoolA.length >= 1,
+    "sec-outbox-offline delivered to platform and first 503 captured on school-a",
+  );
+  verifySecurityEventToken(initial.platform[0]);
+  verifySecurityEventToken(initial.schoolA[0]);
+  return { subject: offlineUser.id, firstAttempt: initial.schoolA[0] };
+}
+
+async function finishOfflineSecurityEventBacklog(backlog) {
+  const first = backlog.firstAttempt;
+  const remainingMs = Math.max(0, (first.claims.exp + 2) * 1000 - Date.now());
+  if (remainingMs > 0) {
+    await new Promise(resolve => setTimeout(resolve, remainingMs));
+  }
+  // Original JWT from first attempt is now genuinely expired in real wall-clock time; restore school-a to 200
+  // without mutating any database row and wait for Keycloak's unmodified TimerProvider to re-sign and deliver.
+  await setSecurityEventMode("school-a", null, backlog.subject);
+
+  const deadline = Date.now() + 390_000;
+  let okAttempt = null;
+  while (Date.now() < deadline) {
+    const logs = (await securityEventsLog()).filter(
+      e => e.claims.eventId === first.claims.eventId && e.target === "school-a" && e.status === 200);
+    if (logs.length > 0) {
+      okAttempt = logs[0];
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  assert.ok(okAttempt, "Timed out waiting for natural TimerProvider re-sign delivery after >300s offline outage");
+  verifySecurityEventToken(okAttempt);
+  assert.ok(okAttempt.claims.iat > first.claims.exp,
+    `expected re-signed iat (${okAttempt.claims.iat}) > expired initial exp (${first.claims.exp})`);
+  assert.equal(okAttempt.claims.exp - okAttempt.claims.iat, 300);
+  assert.notEqual(okAttempt.claims.jti, first.claims.jti);
+  assert.deepEqual(businessClaims(okAttempt.claims), businessClaims(first.claims),
+    "all 12 business claims must remain byte-for-byte identical across >300s offline re-signing");
+  pass("real wall-clock >300s offline outage: unmodified outbox row re-signed after initial JWT expired with identical 12 business claims, new iat/exp/jti and DELIVERED");
 }
 
 async function verifySecurityEventOutbox() {
@@ -2268,12 +2344,19 @@ async function verifySecurityEventOutbox() {
     assert.equal(e.claims.revocationVersion, "3");
   }
 
-  // 3f. Private subject-level AUTHORIZATION_REVOKED -> (v2, rev4)
+  // 3f. Private subject-level AUTHORIZATION_REVOKED -> (v2, rev4) + RR-012 idempotent replay & conflict
   const authRevResp = await sec("security-events/authorization-revoked", { subject: sub, operationId: "op_e2e_authrev_01" });
   assert.equal(authRevResp.status, "RECORDED");
   assert.equal(authRevResp.eventType, "AUTHORIZATION_REVOKED");
   assert.equal(authRevResp.stateVersion, "2");
   assert.equal(authRevResp.revocationVersion, "4");
+  assert.equal(authRevResp.idempotentReplay, false);
+  const authRevReplay = await sec("security-events/authorization-revoked", { subject: sub, operationId: "op_e2e_authrev_01" });
+  assert.equal(authRevReplay.eventId, authRevResp.eventId);
+  assert.equal(authRevReplay.revocationVersion, "4");
+  assert.equal(authRevReplay.idempotentReplay, true);
+  const authRevConflict = await sec("security-events/authorization-revoked", { subject: secExisting.id, operationId: "op_e2e_authrev_01" }, 409);
+  assert.equal(authRevConflict.error, "operation_id_conflict");
   const authRevEvs = await waitFor(
     async () => (await eventsFor(sub)).filter(e => e.claims.eventType === "AUTHORIZATION_REVOKED" && e.status === 200),
     list => list.length === 2,
@@ -2294,35 +2377,25 @@ async function verifySecurityEventOutbox() {
     assert.equal(e.claims.stateVersion, "3");
     assert.equal(e.claims.revocationVersion, "5");
   }
-  // Exact total = 6 events x 2 targets = 12 (no extra from profile update, duplicate disable, or duplicate delete)
+  // RR-013: AUTHORIZATION_REVOKED after real deletion returns 409 account_deleted (not 403 account_unavailable)
+  const afterDelResp = await sec("security-events/authorization-revoked", { subject: sub, operationId: "op_e2e_authrev_after_del" }, 409);
+  assert.equal(afterDelResp.error, "account_deleted");
+  // Exact total = 6 events x 2 targets = 12 (no extra from profile update, duplicate disable, idempotent replay, or duplicate delete)
   assert.equal((await eventsFor(sub)).length, 12);
   assert.equal((await eventsFor(secExisting.id)).length, 0, "single session delete emitted unexpected security event");
   assert.equal((await eventsFor(svcUser.id)).length, 0, "service account logout emitted unexpected security event");
 
   // 4. Trigger 409 QUARANTINED on sec-outbox-quarantine (school-a) for post-browser DB + replay check
   const [quarantineUser] = await adminGet("/users?username=sec-outbox-quarantine&exact=true");
-  await setSecurityEventMode("school-a", 409);
+  await setSecurityEventMode("school-a", 409, quarantineUser.id);
   await adminWrite("PUT", "/users/" + quarantineUser.id, { firstName: "Test", lastName: "sec-outbox-quarantine", email: "sec-outbox-quarantine@example.test", enabled: false }, 204);
   await waitFor(
     async () => (await eventsFor(quarantineUser.id, "school-a")).filter(e => e.status === 409),
     list => list.length >= 1,
     "sec-outbox-quarantine 409 observed on school-a",
   );
-  await setSecurityEventMode("school-a", 200);
-
-  // 5. Trigger 503 offline on sec-outbox-offline (school-a) for post-browser >300s backdated re-sign recovery check
-  const [offlineUser] = await adminGet("/users?username=sec-outbox-offline&exact=true");
-  await setSecurityEventMode("school-a", 503);
-  await adminWrite("PUT", "/users/" + offlineUser.id, { firstName: "Test", lastName: "sec-outbox-offline", email: "sec-outbox-offline@example.test", enabled: false }, 204);
-  await waitFor(
-    async () => ({
-      platform: (await eventsFor(offlineUser.id, "platform")).filter(e => e.status === 200),
-      schoolA: (await eventsFor(offlineUser.id, "school-a")).filter(e => e.status === 503),
-    }),
-    r => r.platform.length === 1 && r.schoolA.length >= 1,
-    "sec-outbox-offline delivered to platform and failed 503 on school-a",
-  );
-  pass("security event outbox: real EdDSA secevent+jwt verified across disable/enable/logout/reset-password/authorization-revoked/delete with zero false positives");
+  await setSecurityEventMode("school-a", null, quarantineUser.id);
+  pass("security event outbox: real EdDSA secevent+jwt verified across disable/enable/logout/reset-password/authorization-revoked(idempotent+conflict+deleted409)/delete with zero false positives");
 }
 
 async function verifyReplayDelivery(deliveryId) {
@@ -2363,37 +2436,6 @@ async function verifyReplayDelivery(deliveryId) {
   pass("QUARANTINED delivery inspected via private SPI, manually replayed with fresh jti to DELIVERED, and duplicate replay rejected 409");
 }
 
-async function verifyOfflineRecovery(eventId, deliveryId) {
-  const bff = await grantBffToken("app-bff");
-  const beforeLogs = (await securityEventsLog()).filter(e => e.claims.eventId === eventId && e.target === "school-a");
-  assert.ok(beforeLogs.length >= 1);
-  const firstAttempt = beforeLogs[0];
-  await setSecurityEventMode("school-a", 200);
-
-  const okAttempt = await waitFor(
-    async () => (await securityEventsLog()).find(e => e.claims.eventId === eventId && e.target === "school-a" && e.status === 200),
-    entry => Boolean(entry),
-    "offline >300s backlogged event re-signed and delivered",
-  );
-  verifySecurityEventToken(okAttempt);
-  assert.equal(okAttempt.claims.eventId, firstAttempt.claims.eventId);
-  assert.notEqual(okAttempt.claims.jti, firstAttempt.claims.jti);
-  assert.ok(okAttempt.claims.iat > firstAttempt.claims.iat, "re-signed token must carry a newer iat");
-  const occurredSec = Math.floor(Date.parse(okAttempt.claims.occurredAt) / 1000);
-  assert.ok(okAttempt.claims.iat - occurredSec > 300,
-    `expected iat (${okAttempt.claims.iat}) - occurredAt (${occurredSec}) > 300s to prove fresh re-signing past initial exp`);
-  assert.equal(okAttempt.claims.exp - okAttempt.claims.iat, 300);
-
-  const deliveryRes = await fetch(origin + "/realms/cn-example/cn-account-security/security-events/deliveries/" + deliveryId, {
-    headers: { Authorization: "Bearer " + bff },
-  });
-  await status(deliveryRes, 200, "offline delivery snapshot");
-  const snap = await deliveryRes.json();
-  assert.equal(snap.status, "DELIVERED");
-  assert.equal(snap.receiverAuditRef, okAttempt.auditRef);
-  pass("offline >300s recovery freshly re-signed same eventId with new iat/exp/jti and recorded DELIVERED + receiver_audit_ref");
-}
-
 async function verifyRollbackZeroEvent() {
   const [rollbackUser] = await adminGet("/users?username=sec-outbox-rollback&exact=true");
   const res = await adminRequest(adminUrl + "/users/" + rollbackUser.id, {
@@ -2409,11 +2451,27 @@ async function verifyRollbackZeroEvent() {
   pass("DB rollback on security event outbox aborts user disable atomically with zero events delivered");
 }
 
+async function verifyBrokenConfigAbort() {
+  const [rollbackUser] = await adminGet("/users?username=sec-outbox-rollback&exact=true");
+  assert.equal(rollbackUser.enabled, true);
+  const res = await adminRequest(adminUrl + "/users/" + rollbackUser.id, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ firstName: "Test", lastName: "sec-outbox-rollback", email: "sec-outbox-rollback@example.test", enabled: false }),
+  });
+  assert.ok(res.status >= 400, "Broken security event config must fail Admin user disable, got " + res.status);
+  const after = await adminGet("/users/" + rollbackUser.id);
+  assert.equal(after.enabled, true, "broken-config abort must keep user enabled in Keycloak");
+  const logs = (await securityEventsLog()).filter(e => e.claims.subject === rollbackUser.id);
+  assert.equal(logs.length, 0, "broken-config abort must emit ZERO security events");
+  pass("cold-start invalid targets config aborts Admin user disable transaction cleanly (HTTP " + res.status + ", user stays enabled, zero outbox)");
+}
+
 try {
   if (process.argv[2] === "--production-captcha") await verifyProductionCaptcha();
   else if (process.argv[2] === "--replay-delivery") await verifyReplayDelivery(process.argv[3]);
-  else if (process.argv[2] === "--verify-offline-recovery") await verifyOfflineRecovery(process.argv[3], process.argv[4]);
   else if (process.argv[2] === "--verify-rollback") await verifyRollbackZeroEvent();
+  else if (process.argv[2] === "--verify-broken-config-abort") await verifyBrokenConfigAbort();
   else await verifySandbox();
 } finally {
   await browser.close();

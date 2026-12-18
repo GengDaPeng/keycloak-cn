@@ -42,6 +42,9 @@ public class SecurityEventDeliveryEntity {
     @Column(name = "locked_until")
     private Long lockedUntil;
 
+    @Column(name = "lease_token", length = 64)
+    private String leaseToken;
+
     @Column(name = "delivered_at")
     private Long deliveredAt;
 
@@ -72,6 +75,8 @@ public class SecurityEventDeliveryEntity {
     public void setLastErrorCode(String lastErrorCode) { this.lastErrorCode = lastErrorCode; }
     public Long getLockedUntil() { return lockedUntil; }
     public void setLockedUntil(Long lockedUntil) { this.lockedUntil = lockedUntil; }
+    public String getLeaseToken() { return leaseToken; }
+    public void setLeaseToken(String leaseToken) { this.leaseToken = leaseToken; }
     public Long getDeliveredAt() { return deliveredAt; }
     public void setDeliveredAt(Long deliveredAt) { this.deliveredAt = deliveredAt; }
     public String getReceiverAuditRef() { return receiverAuditRef; }

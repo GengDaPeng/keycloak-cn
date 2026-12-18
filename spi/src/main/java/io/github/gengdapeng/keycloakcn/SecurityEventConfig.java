@@ -5,9 +5,13 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -29,17 +33,19 @@ final class SecurityEventConfig {
     static final String ENV_TARGETS_FILE = "KC_CN_SECURITY_EVENT_TARGETS_FILE";
     static final String ENV_SIGNING_KEY_FILE = "KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE";
     static final String ENV_POLL_INTERVAL_MS = "KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS";
-    static final String ENV_TOKEN_TTL_SECONDS = "KC_CN_SECURITY_EVENT_TOKEN_TTL_SECONDS";
     static final String ENV_ALLOW_INSECURE_HTTP = "KC_CN_ALLOW_INSECURE_HTTP";
 
     static final String PLATFORM_TARGET_ID = "PLATFORM";
     static final long DEFAULT_POLL_INTERVAL_MS = 5_000L;
-    static final int DEFAULT_TOKEN_TTL_SECONDS = 300;
     private static final long MAX_CONFIG_BYTES = 256L * 1024L;
     private static final Pattern SCHOOL_TARGET_ID = Pattern.compile("^org_[a-f0-9]{24}$");
     private static final Set<String> ROOT_KEYS = Set.of("version", "realms");
     private static final Set<String> REALM_KEYS = Set.of("realm", "sourceRef", "issuer", "targets");
     private static final Set<String> TARGET_KEYS = Set.of("targetId", "endpointUrl", "audienceOrigin");
+    private static final Set<PosixFilePermission> ALLOWED_0600 =
+            EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+    private static final Set<PosixFilePermission> ALLOWED_0400 =
+            EnumSet.of(PosixFilePermission.OWNER_READ);
     private static final Logger LOG = Logger.getLogger(SecurityEventConfig.class);
 
     record Target(String targetId, String endpointUrl, String audienceOrigin) {
@@ -48,7 +54,14 @@ final class SecurityEventConfig {
         }
     }
 
-    record RealmConfig(String realm, String sourceRef, String issuer, List<Target> targets) {}
+    record RealmConfig(String realm, String sourceRef, String issuer, List<Target> targets) {
+        Target targetById(String targetId) {
+            for (Target t : targets) {
+                if (t.targetId().equals(targetId)) return t;
+            }
+            return null;
+        }
+    }
 
     record Snapshot(Map<String, RealmConfig> byRealm, Map<String, RealmConfig> bySourceRef) {
         static final Snapshot EMPTY = new Snapshot(Map.of(), Map.of());
@@ -60,14 +73,16 @@ final class SecurityEventConfig {
             return realm.getId() == null ? null : byRealm.get(realm.getId());
         }
 
-        RealmConfig forRealmOrSource(String realmName, String realmId, String sourceRef) {
+        RealmConfig forSourceOrRealm(String sourceRef, String realmName, String realmId) {
+            if (sourceRef != null && bySourceRef.containsKey(sourceRef)) return bySourceRef.get(sourceRef);
             if (realmName != null && byRealm.containsKey(realmName)) return byRealm.get(realmName);
-            if (realmId != null && byRealm.containsKey(realmId)) return byRealm.get(realmId);
-            return sourceRef == null ? null : bySourceRef.get(sourceRef);
+            return realmId == null ? null : byRealm.get(realmId);
         }
     }
 
-    private record Cached(Path path, long mtimeNanos, long size, Snapshot snapshot) {}
+    record FileStamp(long mtimeNanos, long size) {}
+
+    private record Cached(Path path, FileStamp stamp, Snapshot snapshot) {}
 
     private final Function<String, String> env;
     private volatile Cached cached;
@@ -102,20 +117,6 @@ final class SecurityEventConfig {
         }
     }
 
-    int tokenTtlSeconds() {
-        String raw = env.apply(ENV_TOKEN_TTL_SECONDS);
-        if (blank(raw)) return DEFAULT_TOKEN_TTL_SECONDS;
-        try {
-            int value = Integer.parseInt(raw.strip());
-            if (value < 5 || value > 300) {
-                throw new IllegalArgumentException("Token TTL out of range (5..300): " + value);
-            }
-            return value;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("Invalid " + ENV_TOKEN_TTL_SECONDS, e);
-        }
-    }
-
     boolean allowInsecureHttp() {
         return Boolean.parseBoolean(env.apply(ENV_ALLOW_INSECURE_HTTP));
     }
@@ -126,22 +127,13 @@ final class SecurityEventConfig {
         Path path = Path.of(file.strip());
         Cached current = cached;
         try {
-            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
-            if (!attrs.isRegularFile()) {
-                throw new IllegalArgumentException("Security event targets path must be a regular file");
-            }
-            if (attrs.size() > MAX_CONFIG_BYTES) {
-                throw new IllegalArgumentException("Security event targets file exceeds maximum size");
-            }
-            long mtimeNanos = attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
-                    + attrs.lastModifiedTime().toInstant().getNano();
-            if (current != null && current.path().equals(path)
-                    && current.mtimeNanos() == mtimeNanos && current.size() == attrs.size()) {
+            FileStamp stamp = inspectProtectedFile(path, MAX_CONFIG_BYTES);
+            if (current != null && current.path().equals(path) && current.stamp().equals(stamp)) {
                 return current.snapshot();
             }
             String content = Files.readString(path, StandardCharsets.UTF_8);
             Snapshot parsed = parse(content, allowInsecureHttp());
-            cached = new Cached(path, mtimeNanos, attrs.size(), parsed);
+            cached = new Cached(path, stamp, parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             LOG.errorf("cn_security_event_targets_load_failed error=%s", e.getMessage());
@@ -155,6 +147,30 @@ final class SecurityEventConfig {
     RealmConfig forRealm(RealmModel realm) {
         if (!isTargetsConfigured()) return null;
         return load().forRealm(realm);
+    }
+
+    /**
+     * Enforces protected-file invariants matching jwxt's protected-file boundary:
+     * non-symlink regular file, bounded positive size, and owner-only POSIX mode (0400 or 0600).
+     */
+    static FileStamp inspectProtectedFile(Path path, long maxBytes) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+            throw new IllegalArgumentException("Protected configuration path must be a regular non-symlink file");
+        }
+        if (attrs.size() <= 0 || attrs.size() > maxBytes) {
+            throw new IllegalArgumentException("Protected configuration file size is out of bounds");
+        }
+        PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (posix != null) {
+            Set<PosixFilePermission> perms = posix.readAttributes().permissions();
+            if (!perms.equals(ALLOWED_0600) && !perms.equals(ALLOWED_0400)) {
+                throw new IllegalArgumentException("Protected configuration file mode must be 0600 or 0400");
+            }
+        }
+        long mtimeNanos = attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
+                + attrs.lastModifiedTime().toInstant().getNano();
+        return new FileStamp(mtimeNanos, attrs.size());
     }
 
     static Snapshot parse(String jsonText, boolean allowInsecureHttp) {
@@ -209,6 +225,9 @@ final class SecurityEventConfig {
                 String endpointUrl = validateEndpointUrl(requiredText(targetNode, "endpointUrl", 512), allowInsecureHttp);
                 String audienceOrigin = validateAudienceOrigin(requiredText(targetNode, "audienceOrigin", 255), allowInsecureHttp);
                 targets.add(new Target(targetId, endpointUrl, audienceOrigin));
+            }
+            if (!seenTargetIds.contains(PLATFORM_TARGET_ID)) {
+                throw new IllegalArgumentException("Realm targets must include required PLATFORM target: " + realm);
             }
             var cfg = new RealmConfig(realm, sourceRef, issuer, List.copyOf(targets));
             byRealm.put(realm, cfg);

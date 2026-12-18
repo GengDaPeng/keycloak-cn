@@ -1026,7 +1026,8 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     public Response replaySecurityEventDelivery(@PathParam("deliveryId") String deliveryId) {
         var caller = authorize();
         String validId = deliveryId(deliveryId);
-        var outcome = SecurityEventListenerProvider.sharedStore().replayDelivery(session, caller.realm().getId(), validId);
+        var outcome = SecurityEventListenerProvider.sharedStore()
+                .replayDelivery(session, caller.realm(), SecurityEventListenerProvider.sharedConfig(), validId);
         return switch (outcome) {
             case NOT_FOUND -> failure(404, "not_found");
             case ALREADY_DELIVERED -> failure(409, "already_delivered");
@@ -1040,27 +1041,41 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var caller = authorize();
         if (input == null) return failure(400, "invalid_request");
         String subject = subject(input.subject());
-        operationId(input.operationId());
-        var realmCfg = SecurityEventListenerProvider.sharedConfig().forRealm(caller.realm());
+        String opId = operationId(input.operationId());
+        SecurityEventConfig.RealmConfig realmCfg;
+        try {
+            realmCfg = SecurityEventListenerProvider.sharedConfig().forRealm(caller.realm());
+        } catch (RuntimeException e) {
+            return failure(503, "unavailable");
+        }
         if (realmCfg == null) return failure(503, "unavailable");
         var user = session.users().getUserById(caller.realm(), subject);
-        if (user == null || user.isServiceAccount()) return failure(403, "account_unavailable");
-        var recorded = SecurityEventListenerProvider.sharedStore()
-                .recordAuthorizationRevoked(session, caller.realm(), realmCfg, subject, user.isEnabled());
-        if (recorded == null) return failure(409, "account_deleted");
-        var payload = new LinkedHashMap<String, Object>();
-        payload.put("status", "RECORDED");
-        payload.put("eventId", recorded.eventId());
-        payload.put("subject", recorded.subject());
-        payload.put("eventType", recorded.eventType().name());
-        payload.put("accountStatus", recorded.accountStatus().name());
-        payload.put("stateVersion", Long.toString(recorded.stateVersion()));
-        payload.put("revocationVersion", Long.toString(recorded.revocationVersion()));
-        payload.put("revokedThrough", recorded.revokedThroughSec() == null
-                ? null : SecurityEventModels.formatUtcIso(recorded.revokedThroughSec()));
-        payload.put("occurredAt", SecurityEventModels.formatUtcIso(recorded.occurredAtSec()));
-        payload.put("deliveryCount", recorded.deliveryCount());
-        return response(200, payload);
+        if (user != null && user.isServiceAccount()) return failure(403, "account_unavailable");
+        Boolean currentUserEnabled = user == null ? null : user.isEnabled();
+        var result = SecurityEventListenerProvider.sharedStore().recordAuthorizationRevoked(
+                session, caller.realm(), realmCfg, caller.client().getClientId(), subject, opId, currentUserEnabled);
+        return switch (result.status()) {
+            case OPERATION_CONFLICT -> failure(409, "operation_id_conflict");
+            case ACCOUNT_DELETED -> failure(409, "account_deleted");
+            case ACCOUNT_UNAVAILABLE -> failure(403, "account_unavailable");
+            case RECORDED, IDEMPOTENT_REPLAY -> {
+                var recorded = result.event();
+                var payload = new LinkedHashMap<String, Object>();
+                payload.put("status", "RECORDED");
+                payload.put("eventId", recorded.eventId());
+                payload.put("subject", recorded.subject());
+                payload.put("eventType", recorded.eventType().name());
+                payload.put("accountStatus", recorded.accountStatus().name());
+                payload.put("stateVersion", Long.toString(recorded.stateVersion()));
+                payload.put("revocationVersion", Long.toString(recorded.revocationVersion()));
+                payload.put("revokedThrough", recorded.revokedThroughSec() == null
+                        ? null : SecurityEventModels.formatUtcIso(recorded.revokedThroughSec()));
+                payload.put("occurredAt", SecurityEventModels.formatUtcIso(recorded.occurredAtSec()));
+                payload.put("deliveryCount", recorded.deliveryCount());
+                payload.put("idempotentReplay", recorded.idempotentReplay());
+                yield response(200, payload);
+            }
+        };
     }
 
     private String issueProof(Caller caller, String subject, String channel, String loginRef, String opId,
