@@ -2138,10 +2138,265 @@ async function verifySandbox() {
   assert.equal(attempts, 2);
   assert.deepEqual(observed, [401, 200]);
   pass("master token lifetime 60s elapsed: proactive renewal succeeded; real expired bearer 401 retried once to 200");
+  await verifySecurityEvents();
+}
+
+function verifySeceventJwt(entry, expectedTargetId, expectedAudienceOrigin) {
+  const pubKey = createPublicKey(process.env.E2E_SECEVENT_PUBKEY_PEM);
+  const parts = entry.token.split(".");
+  assert.equal(parts.length, 3);
+  const header = JSON.parse(Buffer.from(parts[0], "base64url"));
+  assert.deepEqual(Object.keys(header).sort(), ["alg", "kid", "typ"]);
+  assert.equal(header.alg, "EdDSA");
+  assert.equal(header.kid, "e2e-secevent-ed25519");
+  assert.equal(header.typ, "secevent+jwt");
+  assert.equal(verify(null, Buffer.from(parts[0] + "." + parts[1]), pubKey, Buffer.from(parts[2], "base64url")), true);
+  const claims = JSON.parse(Buffer.from(parts[1], "base64url"));
+  assert.deepEqual(Object.keys(claims).sort(), [
+    "accountStatus", "aud", "eventId", "eventType", "exp", "iat", "iss", "jti", "nbf",
+    "occurredAt", "revocationVersion", "revokedThrough", "schemaVersion", "scope",
+    "sourceRef", "stateVersion", "subject", "targetSchoolId",
+  ]);
+  assert.equal(claims.iss, "https://idp.e2e.test/realms/cn-example");
+  assert.equal(claims.aud, expectedAudienceOrigin + "/api/v1/auth/security-events");
+  assert.equal(claims.exp - claims.iat, 300);
+  assert.equal(claims.nbf, claims.iat);
+  assert.equal(claims.schemaVersion, 1);
+  assert.equal(claims.sourceRef, "kc-e2e-main");
+  assert.equal(claims.targetSchoolId, expectedTargetId);
+  assert.equal(claims.scope, "SOURCE_SUBJECT");
+  return claims;
+}
+
+async function seceventLog() {
+  return json(origin + "/mock/secevent-log", { headers: fixtureHeaders });
+}
+
+async function seceventMode(target, forcedStatus) {
+  await json(origin + "/mock/secevent-mode", {
+    method: "POST", headers: { ...fixtureHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ target, status: forcedStatus }),
+  });
+}
+
+async function bffToken() {
+  const secret = createHmac("sha256", process.env.E2E_FIXTURE).update("app-bff").digest("hex");
+  return (await token(oidc, { client_id: "app-bff", client_secret: secret, grant_type: "client_credentials" })).access_token;
+}
+
+async function verifySecurityEvents() {
+  const secBase = origin + "/realms/cn-example/cn-account-security/";
+  const bearer = await bffToken();
+  async function sec(path, body, expected = 200) {
+    const res = await fetch(secBase + path, {
+      method: body !== undefined ? "POST" : "GET",
+      headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json" },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    assert.equal(res.status, expected, path + " -> " + res.status);
+    return res.json();
+  }
+
+  // 1. Zero false positives after the entire existing E2E suite (profile edits, own-phone, password change, revoke-others/all, web logout, brute-force, realm toggle).
+  assert.deepEqual(await seceventLog(), [], "Expected zero security events from existing E2E suite");
+
+  // Service account disable and single-session DELETE must also produce zero events.
+  const svcUsers = await adminGet("/users?username=service-account-app-forbidden&exact=true");
+  assert.equal(svcUsers.length, 1);
+  await adminWrite("PUT", "/users/" + svcUsers[0].id, { enabled: false }, 204);
+  await adminWrite("PUT", "/users/" + svcUsers[0].id, { enabled: true }, 204);
+  const mainUser = (await adminGet("/users?username=secevt-main&exact=true"))[0];
+  const bffSecret = createHmac("sha256", process.env.E2E_FIXTURE).update("app-bff").digest("hex");
+  const mainGrant = await token(oidc, { client_id: "app-bff", client_secret: bffSecret, grant_type: "password", username: "secevt-main", password });
+  const mainClaims = JSON.parse(Buffer.from(mainGrant.access_token.split(".")[1], "base64url"));
+  await status(await adminRequest(adminUrl + "/sessions/" + mainClaims.sid, { method: "DELETE" }), 204, "single session delete");
+  await new Promise(r => setTimeout(r, 700));
+  assert.deepEqual(await seceventLog(), [], "Service account toggle and single-session delete must not emit security events");
+
+  const byName = async (name) => (await adminGet("/users?username=" + encodeURIComponent(name) + "&exact=true"))[0];
+  const rbUser = await byName("secevt-rollback");
+  const offlineUser = await byName("secevt-offline");
+  const quarantineUser = await byName("secevt-quarantine");
+
+  async function waitDeliveries(subject, eventType, expectedCount) {
+    return waitFor(seceventLog,
+      log => log.filter(e => e.claims.subject === subject && e.claims.eventType === eventType && e.status === 200).length >= expectedCount,
+      `${subject} ${eventType} deliveries`);
+  }
+
+  // 2. Overlapping same-direction Admin disable -> strictly 1 logical ACCOUNT_DISABLED (2 deliveries) -> profile no-op -> overlapping Admin re-enable -> strictly 1 logical ACCOUNT_ENABLED
+  await Promise.all([
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: false }, 204),
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: false }, 204),
+  ]);
+  let log = await waitDeliveries(mainUser.id, "ACCOUNT_DISABLED", 2);
+  await new Promise(r => setTimeout(r, 700));
+  const disEntries = (await seceventLog()).filter(e => e.claims.subject === mainUser.id && e.claims.eventType === "ACCOUNT_DISABLED");
+  assert.equal(disEntries.length, 2, "Overlapping Admin disable must emit exactly 1 logical event (2 target deliveries)");
+  for (const e of disEntries) {
+    const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
+      e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
+    assert.equal(c.accountStatus, "DISABLED");
+    assert.equal(c.stateVersion, "1");
+    assert.equal(c.revocationVersion, "1");
+    assert.equal(c.revokedThrough, c.occurredAt);
+  }
+  const disabledThrough = disEntries[0].claims.revokedThrough;
+
+  // Profile edit without enabled flip => zero new event
+  await adminWrite("PUT", "/users/" + mainUser.id, { firstName: "NoFlip" }, 204);
+  await new Promise(r => setTimeout(r, 700));
+  assert.equal((await seceventLog()).length, 2);
+
+  // Overlapping re-enable => strictly 1 logical ACCOUNT_ENABLED (stateVersion=2, revocationVersion=1 preserved)
+  await Promise.all([
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: true }, 204),
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: true }, 204),
+  ]);
+  log = await waitDeliveries(mainUser.id, "ACCOUNT_ENABLED", 2);
+  await new Promise(r => setTimeout(r, 700));
+  const enEntries = (await seceventLog()).filter(x => x.claims.subject === mainUser.id && x.claims.eventType === "ACCOUNT_ENABLED");
+  assert.equal(enEntries.length, 2, "Overlapping Admin enable must emit exactly 1 logical event (2 target deliveries)");
+  for (const e of enEntries) {
+    const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
+      e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
+    assert.equal(c.accountStatus, "ENABLED");
+    assert.equal(c.stateVersion, "2");
+    assert.equal(c.revocationVersion, "1");
+    assert.equal(c.revokedThrough, disabledThrough);
+  }
+
+  // Admin logout & reset-password -> SESSIONS_REVOKED (revocationVersion 2 & 3)
+  await status(await adminRequest(adminUrl + "/users/" + mainUser.id + "/logout", { method: "POST" }), 204, "admin logout");
+  await waitDeliveries(mainUser.id, "SESSIONS_REVOKED", 2);
+  await adminWrite("PUT", "/users/" + mainUser.id + "/reset-password", { type: "password", value: password + "2", temporary: false }, 204);
+  log = await waitDeliveries(mainUser.id, "SESSIONS_REVOKED", 4);
+  const revVersions = [...new Set(log.filter(x => x.claims.subject === mainUser.id && x.claims.eventType === "SESSIONS_REVOKED").map(x => x.claims.revocationVersion))].sort();
+  assert.deepEqual(revVersions, ["2", "3"]);
+
+  // 3. Private authorization-revoked (idempotent replay, cross-subject 409, unknown 403, GET delivery)
+  const ar1 = await sec("security-events/authorization-revoked", { subject: mainUser.id, operationId: "op_e2e_authz_01" }, 200);
+  assert.equal(ar1.idempotentReplay, false);
+  assert.equal(ar1.revocationVersion, "4");
+  assert.equal(ar1.deliveryIds.length, 2);
+  const arReplay = await sec("security-events/authorization-revoked", { subject: mainUser.id, operationId: "op_e2e_authz_01" }, 200);
+  assert.equal(arReplay.idempotentReplay, true);
+  assert.equal(arReplay.eventId, ar1.eventId);
+  assert.equal((await sec("security-events/authorization-revoked", { subject: offlineUser.id, operationId: "op_e2e_authz_01" }, 409)).error, "operation_conflict");
+  assert.equal((await sec("security-events/authorization-revoked", { subject: "00000000-0000-0000-0000-000000000000", operationId: "op_e2e_authz_02" }, 403)).error, "account_unavailable");
+  await waitDeliveries(mainUser.id, "AUTHORIZATION_REVOKED", 2);
+  const dlvView = await sec("security-events/deliveries/" + ar1.deliveryIds[0], undefined, 200);
+  assert.equal(dlvView.status, "DELIVERED");
+  assert.ok(dlvView.receiverAuditRef && dlvView.receiverAuditRef.startsWith("aud_e2e_"));
+
+  // 4. Delete user -> ACCOUNT_DELETED tombstone + 409 account_deleted afterwards
+  await status(await adminRequest(adminUrl + "/users/" + mainUser.id, { method: "DELETE" }), 204, "admin delete");
+  log = await waitDeliveries(mainUser.id, "ACCOUNT_DELETED", 2);
+  for (const e of log.filter(x => x.claims.subject === mainUser.id && x.claims.eventType === "ACCOUNT_DELETED")) {
+    const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
+      e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
+    assert.equal(c.accountStatus, "DELETED");
+    assert.equal(c.stateVersion, "3");
+    assert.equal(c.revocationVersion, "5");
+  }
+  assert.equal((await sec("security-events/authorization-revoked", { subject: mainUser.id, operationId: "op_e2e_authz_after_del" }, 409)).error, "account_deleted");
+
+  // 5. Fail-closed atomic rollback: outbox CHECK constraint rolls back user disable with zero outbound events
+  const rbRes = await adminRequest(adminUrl + "/users/" + rbUser.id, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: false }),
+  });
+  assert.ok(rbRes.status >= 400, "Expected rollback failure, got " + rbRes.status);
+  assert.equal((await adminGet("/users/" + rbUser.id)).enabled, true, "User disable must roll back atomically");
+  assert.equal((await seceventLog()).filter(e => e.claims.subject === rbUser.id).length, 0);
+
+  // 6. 409 QUARANTINED -> GET -> replay -> DELIVERED -> 409 already_delivered
+  await seceventMode("school-a", 409);
+  const qRes = await sec("security-events/authorization-revoked", { subject: quarantineUser.id, operationId: "op_e2e_quarantine_01" }, 200);
+  let schoolADlvId = null;
+  await waitFor(async () => {
+    for (const id of qRes.deliveryIds) {
+      const view = await sec("security-events/deliveries/" + id, undefined, 200);
+      if (view.targetId === "org_0123456789abcdef01234567") {
+        schoolADlvId = id;
+        return view.status === "QUARANTINED" && view.lastHttpStatus === 409;
+      }
+    }
+    return false;
+  }, Boolean, "school-a QUARANTINED");
+  await seceventMode("school-a", null);
+  await sec("security-events/deliveries/" + schoolADlvId + "/replay", {}, 200);
+  await waitFor(() => sec("security-events/deliveries/" + schoolADlvId, undefined, 200),
+    v => v.status === "DELIVERED" && Boolean(v.receiverAuditRef), "replayed school-a DELIVERED");
+  assert.equal((await sec("security-events/deliveries/" + schoolADlvId + "/replay", {}, 409)).error, "already_delivered");
+
+  // 6b. RR-003: Native permanent brute-force lockout produces zero events; subsequent Admin re-enable emits ACCOUNT_ENABLED with preserved revocation boundary
+  const realmBeforeLock = await adminGet();
+  try {
+    await adminWrite("PUT", "", { bruteForceProtected: true, permanentLockout: true, failureFactor: 2 }, 204);
+    const beforeLockCount = (await seceventLog()).filter(e => e.claims.subject === quarantineUser.id).length;
+    for (let i = 0; i < 2; i++) {
+      await fetch(oidc + "/token", {
+        method: "POST",
+        body: new URLSearchParams({ client_id: "app-bff", client_secret: bffSecret, grant_type: "password", username: "secevt-quarantine", password: "wrong-password" }),
+      });
+    }
+    await waitFor(() => adminGet("/users/" + quarantineUser.id), u => u.enabled === false, "permanent brute-force lockout");
+    await new Promise(r => setTimeout(r, 700));
+    assert.equal((await seceventLog()).filter(e => e.claims.subject === quarantineUser.id).length, beforeLockCount,
+      "Native permanent lockout must emit zero security events");
+    await adminWrite("PUT", "/users/" + quarantineUser.id, { enabled: true }, 204);
+    const afterReenable = await waitDeliveries(quarantineUser.id, "ACCOUNT_ENABLED", 2);
+    const reenableEntries = afterReenable.filter(e => e.claims.subject === quarantineUser.id && e.claims.eventType === "ACCOUNT_ENABLED");
+    assert.equal(reenableEntries.length, 2);
+    for (const e of reenableEntries) {
+      const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
+        e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
+      assert.equal(c.accountStatus, "ENABLED");
+      assert.equal(c.stateVersion, "2");
+      assert.equal(c.revocationVersion, "1");
+      assert.equal(c.revokedThrough, qRes.revokedThrough);
+    }
+  } finally {
+    await adminWrite("PUT", "", {
+      bruteForceProtected: realmBeforeLock.bruteForceProtected,
+      permanentLockout: realmBeforeLock.permanentLockout,
+      failureFactor: realmBeforeLock.failureFactor,
+    }, 204);
+  }
+
+  // 7. Queue offline >300s test: school-a returns 503 while platform succeeds
+  await seceventMode("school-a", 503);
+  await adminWrite("PUT", "/users/" + offlineUser.id, { enabled: false }, 204);
+  await waitFor(seceventLog,
+    entries => entries.some(e => e.claims.subject === offlineUser.id && e.target === "platform" && e.status === 200)
+      && entries.some(e => e.claims.subject === offlineUser.id && e.target === "school-a" && e.status === 503),
+    "secevt-offline initial 503 attempt");
+  pass("security-events: 5 event types + Ed25519 18-claim JWS + zero false positives + atomic rollback + QUARANTINED replay + offline 503 queued");
+}
+
+async function verifyOfflineRecovery() {
+  const offlineUser = (await adminGet("/users?username=secevt-offline&exact=true"))[0];
+  const before = (await seceventLog()).filter(e => e.claims.subject === offlineUser.id && e.target === "school-a");
+  assert.ok(before.length >= 1 && before.every(e => e.status === 503));
+  const firstJti = before[0].claims.jti;
+  const eventId = before[0].claims.eventId;
+
+  await seceventMode("school-a", null);
+  const after = await waitFor(seceventLog,
+    entries => entries.some(e => e.claims.subject === offlineUser.id && e.target === "school-a" && e.status === 200),
+    "secevt-offline >300s recovery delivery");
+  const recovered = after.find(e => e.claims.subject === offlineUser.id && e.target === "school-a" && e.status === 200);
+  const claims = verifySeceventJwt(recovered, "org_0123456789abcdef01234567", "https://school-a.e2e.test");
+  assert.equal(claims.eventId, eventId);
+  assert.notEqual(claims.jti, firstJti);
+  const occurredSec = Math.floor(Date.parse(claims.occurredAt) / 1000);
+  assert.ok(claims.iat - occurredSec >= 350, `Expected fresh re-sign >300s after occurredAt, got ${claims.iat - occurredSec}s`);
+  pass(`security-events: >300s offline recovery re-signed fresh Ed25519 JWT (delta=${claims.iat - occurredSec}s, new jti) and delivered 200 APPLIED`);
 }
 
 try {
   if (process.argv[2] === "--production-captcha") await verifyProductionCaptcha();
+  else if (process.argv[2] === "--verify-offline-recovery") await verifyOfflineRecovery();
   else await verifySandbox();
 } finally {
   await browser.close();

@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.1.xsd">
+
+    <changeSet author="keycloak-cn" id="cn-security-events-1">
+        <createTable tableName="cn_subject_security_state">
+            <column name="realm_id" type="VARCHAR(36)"><constraints nullable="false"/></column>
+            <column name="subject" type="VARCHAR(255)"><constraints nullable="false"/></column>
+            <column name="account_status" type="VARCHAR(32)"><constraints nullable="false"/></column>
+            <column name="state_version" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="revocation_version" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="revoked_through_sec" type="BIGINT"/>
+            <column name="permanent_lockout" type="BOOLEAN" defaultValueBoolean="false"><constraints nullable="false"/></column>
+            <column name="updated_at" type="BIGINT"><constraints nullable="false"/></column>
+        </createTable>
+        <addPrimaryKey tableName="cn_subject_security_state" columnNames="realm_id, subject"
+                       constraintName="pk_cn_subject_security_state"/>
+
+        <createTable tableName="cn_security_event_outbox">
+            <column name="event_id" type="VARCHAR(64)"><constraints primaryKey="true" primaryKeyName="pk_cn_sec_event_outbox" nullable="false"/></column>
+            <column name="realm_id" type="VARCHAR(36)"><constraints nullable="false"/></column>
+            <column name="source_ref" type="VARCHAR(256)"><constraints nullable="false"/></column>
+            <column name="subject" type="VARCHAR(255)"><constraints nullable="false"/></column>
+            <column name="event_type" type="VARCHAR(64)"><constraints nullable="false"/></column>
+            <column name="occurred_at_sec" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="account_status" type="VARCHAR(32)"><constraints nullable="false"/></column>
+            <column name="state_version" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="revocation_version" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="revoked_through_sec" type="BIGINT"/>
+            <column name="operation_key" type="VARCHAR(128)"/>
+            <column name="created_at" type="BIGINT"><constraints nullable="false"/></column>
+        </createTable>
+        <addUniqueConstraint tableName="cn_security_event_outbox" columnNames="operation_key"
+                             constraintName="uq_cn_sec_outbox_op_key"/>
+        <createIndex tableName="cn_security_event_outbox" indexName="idx_cn_sec_outbox_realm_sub">
+            <column name="realm_id"/>
+            <column name="subject"/>
+        </createIndex>
+
+        <createTable tableName="cn_security_event_delivery">
+            <column name="delivery_id" type="VARCHAR(64)"><constraints primaryKey="true" primaryKeyName="pk_cn_sec_event_delivery" nullable="false"/></column>
+            <column name="event_id" type="VARCHAR(64)"><constraints nullable="false"/></column>
+            <column name="target_id" type="VARCHAR(64)"><constraints nullable="false"/></column>
+            <column name="endpoint_url" type="VARCHAR(512)"><constraints nullable="false"/></column>
+            <column name="audience_origin" type="VARCHAR(256)"><constraints nullable="false"/></column>
+            <column name="status" type="VARCHAR(32)"><constraints nullable="false"/></column>
+            <column name="attempt_count" type="INTEGER"><constraints nullable="false"/></column>
+            <column name="next_attempt_at" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="last_http_status" type="INTEGER"/>
+            <column name="last_error_code" type="VARCHAR(128)"/>
+            <column name="locked_until" type="BIGINT"/>
+            <column name="delivered_at" type="BIGINT"/>
+            <column name="receiver_audit_ref" type="VARCHAR(128)"/>
+            <column name="created_at" type="BIGINT"><constraints nullable="false"/></column>
+            <column name="updated_at" type="BIGINT"><constraints nullable="false"/></column>
+        </createTable>
+        <addForeignKeyConstraint baseTableName="cn_security_event_delivery" baseColumnNames="event_id"
+                                 constraintName="fk_cn_sec_delivery_event"
+                                 referencedTableName="cn_security_event_outbox" referencedColumnNames="event_id"
+                                 onDelete="CASCADE"/>
+        <addUniqueConstraint tableName="cn_security_event_delivery" columnNames="event_id, target_id"
+                             constraintName="uq_cn_sec_delivery_event_target"/>
+        <createIndex tableName="cn_security_event_delivery" indexName="idx_cn_sec_delivery_poll">
+            <column name="status"/>
+            <column name="next_attempt_at"/>
+        </createIndex>
+    </changeSet>
+</databaseChangeLog>

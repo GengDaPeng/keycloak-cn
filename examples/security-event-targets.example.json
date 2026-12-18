@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "realms": {
+    "cn-example": {
+      "sourceRef": "kc-central-main",
+      "issuer": "https://idp.example.edu.cn/realms/cn-example",
+      "targets": [
+        {
+          "targetId": "PLATFORM",
+          "audienceOrigin": "https://platform.example.edu.cn",
+          "endpointUrl": "https://platform.example.edu.cn/api/v1/auth/security-events"
+        },
+        {
+          "targetId": "org_0123456789abcdef01234567",
+          "audienceOrigin": "https://school-a.example.edu.cn",
+          "endpointUrl": "https://school-a.example.edu.cn/api/v1/auth/security-events"
+        }
+      ]
+    }
+  }
+}

@@ -55,6 +55,35 @@ final class HttpTransport {
         return uri;
     }
 
+    record HttpResult(int status, byte[] body) {}
+
+    static HttpResult postJson(URI uri, String bearerToken, String jsonBody,
+                               int timeoutSeconds, int maxResponseBytes, boolean allowInsecureHttp) throws IOException {
+        var request = HttpRequest.newBuilder(endpoint(uri, allowInsecureHttp))
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .header("Authorization", "Bearer " + bearerToken)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                .build();
+        var pending = CLIENT.sendAsync(request, response -> response.statusCode() == 200
+                ? new BoundedBody(maxResponseBytes) : HttpResponse.BodySubscribers.replacing(new byte[0]));
+        try {
+            var response = pending.get(timeoutSeconds, TimeUnit.SECONDS);
+            return new HttpResult(response.statusCode(), response.body());
+        } catch (InterruptedException e) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IOException("HTTP request interrupted", e);
+        } catch (TimeoutException e) {
+            pending.cancel(true);
+            throw new IOException("HTTP response timed out", e);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException io) throw io;
+            throw new IOException("HTTP request failed", e.getCause());
+        }
+    }
+
     static JsonNode json(HttpRequest request) throws IOException {
         return exchange(request, true);
     }
@@ -112,9 +141,11 @@ final class HttpTransport {
     }
 
     private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+        private BoundedBody() { this(MAX_RESPONSE); }
+        private BoundedBody(int maxBytes) { this.remaining = maxBytes; }
         private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
         private Flow.Subscription subscription;
-        private int remaining = MAX_RESPONSE;
+        private int remaining;
 
         @Override public CompletionStage<byte[]> getBody() { return delegate.getBody(); }
 

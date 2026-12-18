@@ -18,12 +18,12 @@ RUN --mount=type=cache,target=/root/.m2 KEYCLOAKIFY_USE_DEFAULT_MAVEN_REPO=true 
 
 FROM ${PROVIDER_SOURCE} AS providers
 
-FROM quay.io/keycloak/keycloak:26.8.2 AS optimized
+FROM quay.io/keycloak/keycloak:26.8.3 AS optimized
 ENV LIQUIBASE_ANALYTICS_ENABLED=false
 COPY --from=providers --chown=keycloak:keycloak /keycloak-cn-spi.jar /keycloak-cn-theme.jar /opt/keycloak/providers/
 RUN /opt/keycloak/bin/kc.sh build --db=postgres --health-enabled=true
 
-FROM quay.io/keycloak/keycloak:26.8.2
+FROM quay.io/keycloak/keycloak:26.8.3
 ENV LIQUIBASE_ANALYTICS_ENABLED=false
 COPY --from=optimized /opt/keycloak/ /opt/keycloak/
 ENTRYPOINT ["/opt/keycloak/bin/kc.sh"]

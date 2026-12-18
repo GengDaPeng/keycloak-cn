@@ -2,7 +2,7 @@
   "name": "keycloak-cn-theme",
   "private": true,
   "license": "Apache-2.0",
-  "version": "26.8.2-cn.6",
+  "version": "26.8.3-cn.1",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
