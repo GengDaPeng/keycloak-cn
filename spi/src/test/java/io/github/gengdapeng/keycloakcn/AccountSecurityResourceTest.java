@@ -1092,4 +1092,74 @@ class AccountSecurityResourceTest {
         assertEquals("rate_limited", limited.get("error"));
         assertEquals("captcha_source", limited.get("limitScope"));
     }
+
+    @Test void securityEventEndpointsMapResponsesAndErrors() {
+        var outboxSvc = mock(SecurityEventOutboxService.class);
+        var secApi = new AccountSecurityResource(session, outboxSvc);
+        String dlvId = "dlv_0123456789abcdef0123456789abcdef";
+
+        // Input validation
+        assertEquals(Map.of("error", "invalid_request"), body(() -> secApi.authorizationRevoked(null), 400));
+        assertEquals(Map.of("error", "delivery_id_invalid"), body(() -> secApi.securityEventDelivery("bad-id"), 400));
+        assertEquals(Map.of("error", "delivery_id_invalid"), body(() -> secApi.replaySecurityEventDelivery("bad-id"), 400));
+
+        // Authorization-revoked success & error mappings
+        var outbox = new SecurityEventOutboxEntity();
+        outbox.setEventId("evt_0123456789abcdef0123456789abcdef");
+        outbox.setEventType(SecurityEventOutboxService.TYPE_AUTHZ_REVOKED);
+        outbox.setSubject(SUBJECT);
+        outbox.setAccountStatus(SecurityEventOutboxService.STATUS_ENABLED);
+        outbox.setStateVersion(1L);
+        outbox.setRevocationVersion(2L);
+        outbox.setRevokedThroughSec(1797113400L);
+        when(outboxSvc.recordAuthorizationRevoked(session, realm, "bff", SUBJECT, "op_authz_01"))
+                .thenReturn(new SecurityEventOutboxService.AuthzRevokeResult(
+                        new SecurityEventOutboxService.RecordedEvent(outbox, List.of(dlvId), false), null));
+        var ok = body(() -> secApi.authorizationRevoked(new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_authz_01")), 200);
+        assertEquals("QUEUED", ok.get("status"));
+        assertEquals("2", ok.get("revocationVersion"));
+        assertEquals(List.of(dlvId), ok.get("deliveryIds"));
+
+        when(outboxSvc.recordAuthorizationRevoked(session, realm, "bff", SUBJECT, "op_conflict"))
+                .thenReturn(new SecurityEventOutboxService.AuthzRevokeResult(null, SecurityEventOutboxService.AuthzRevokeError.OPERATION_CONFLICT));
+        assertEquals(Map.of("error", "operation_conflict"),
+                body(() -> secApi.authorizationRevoked(new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_conflict")), 409));
+
+        when(outboxSvc.recordAuthorizationRevoked(session, realm, "bff", SUBJECT, "op_deleted"))
+                .thenReturn(new SecurityEventOutboxService.AuthzRevokeResult(null, SecurityEventOutboxService.AuthzRevokeError.ACCOUNT_DELETED));
+        assertEquals(Map.of("error", "account_deleted"),
+                body(() -> secApi.authorizationRevoked(new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_deleted")), 409));
+
+        when(outboxSvc.recordAuthorizationRevoked(session, realm, "bff", SUBJECT, "op_unknown"))
+                .thenReturn(new SecurityEventOutboxService.AuthzRevokeResult(null, SecurityEventOutboxService.AuthzRevokeError.ACCOUNT_UNAVAILABLE));
+        assertEquals(Map.of("error", "account_unavailable"),
+                body(() -> secApi.authorizationRevoked(new AccountSecurityResource.AuthorizationRevokedInput(SUBJECT, "op_unknown")), 403));
+
+        // GET delivery & POST replay
+        var dlv = new SecurityEventDeliveryEntity();
+        dlv.setDeliveryId(dlvId);
+        dlv.setEventId(outbox.getEventId());
+        dlv.setTargetId("PLATFORM");
+        dlv.setEndpointUrl("https://platform.example.edu.cn/api/v1/auth/security-events");
+        dlv.setAudienceOrigin("https://platform.example.edu.cn");
+        dlv.setStatus(SecurityEventOutboxService.DLV_DELIVERED);
+        dlv.setAttemptCount(1);
+        dlv.setReceiverAuditRef("aud_123");
+        when(outboxSvc.getDelivery(session, realm, dlvId)).thenReturn(new SecurityEventOutboxService.DeliveryView(dlv, outbox));
+        var got = body(() -> secApi.securityEventDelivery(dlvId), 200);
+        assertEquals("DELIVERED", got.get("status"));
+        assertEquals("aud_123", got.get("receiverAuditRef"));
+
+        when(outboxSvc.replayDelivery(session, realm, dlvId))
+                .thenReturn(new SecurityEventOutboxService.ReplayResult(null, SecurityEventOutboxService.ReplayError.ALREADY_DELIVERED));
+        assertEquals(Map.of("error", "already_delivered"), body(() -> secApi.replaySecurityEventDelivery(dlvId), 409));
+
+        when(outboxSvc.replayDelivery(session, realm, dlvId))
+                .thenReturn(new SecurityEventOutboxService.ReplayResult(null, SecurityEventOutboxService.ReplayError.TARGET_NOT_CONFIGURED));
+        assertEquals(Map.of("error", "target_not_configured"), body(() -> secApi.replaySecurityEventDelivery(dlvId), 409));
+
+        when(outboxSvc.replayDelivery(session, realm, dlvId))
+                .thenReturn(new SecurityEventOutboxService.ReplayResult(dlv, null));
+        assertEquals("QUEUED", body(() -> secApi.replaySecurityEventDelivery(dlvId), 200).get("status"));
+    }
 }

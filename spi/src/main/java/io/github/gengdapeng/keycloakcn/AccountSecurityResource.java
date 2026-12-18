@@ -12,6 +12,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -21,6 +22,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import org.keycloak.events.EventBuilder;
+import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventType;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
@@ -48,10 +50,16 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     private static final Pattern LOGIN_REF = Pattern.compile("[a-zA-Z0-9._:-]{8,128}");
     private static final Pattern PROOF_TOKEN = Pattern.compile("[a-f0-9]{64}");
     private static final Pattern REG_REF = Pattern.compile("[a-zA-Z][a-zA-Z0-9._-]{7,63}");
+    private static final Pattern DELIVERY_ID = Pattern.compile("dlv_[a-f0-9]{32}");
 
     private final KeycloakSession session;
+    private final SecurityEventOutboxService outboxOverride;
 
-    public AccountSecurityResource(KeycloakSession session) { this.session = session; }
+    public AccountSecurityResource(KeycloakSession session) { this(session, null); }
+    AccountSecurityResource(KeycloakSession session, SecurityEventOutboxService outboxOverride) {
+        this.session = session;
+        this.outboxOverride = outboxOverride;
+    }
     @Override public Object getResource() { return this; }
     @Override public void close() {}
 
@@ -64,6 +72,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
     public record PasswordActionPrepareInput(String subject, String targetClientId, String channel, String platformLoginRef, String operationId) {}
     public record RevokeSessionsInput(String subject, String channel, String platformLoginRef, String operationId,
                                       String keepIdpSessionId, String onlyIdpSessionId) {}
+    public record AuthorizationRevokedInput(String subject, String operationId) {}
 
     private record Caller(RealmModel realm, ClientModel client, CnSettings policy, CnSettings sms, int proofTtl, int ticketTtl) {
         String oldOtpKey(String subject, String channel, String loginRef, String operationId) {
@@ -982,6 +991,104 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         var user = session.users().getUserByUsername(caller.realm(), ref);
         return user == null || user.isServiceAccount()
                 ? failure(404, "not_found") : response(200, Map.of("subject", user.getId()));
+    }
+
+    @POST
+    @Path("security-events/authorization-revoked")
+    public Response authorizationRevoked(AuthorizationRevokedInput input) {
+        var caller = authorize();
+        if (input == null) return failure(400, "invalid_request");
+        String subject = subject(input.subject());
+        String opId = operationId(input.operationId());
+        var result = securityEvents().recordAuthorizationRevoked(session, caller.realm(),
+                caller.client().getClientId(), subject, opId);
+        if (result.error() != null) {
+            return switch (result.error()) {
+                case UNAVAILABLE -> failure(503, "unavailable");
+                case OPERATION_CONFLICT -> failure(409, "operation_conflict");
+                case ACCOUNT_DELETED -> failure(409, "account_deleted");
+                case ACCOUNT_UNAVAILABLE -> failure(403, "account_unavailable");
+            };
+        }
+        var recorded = result.recorded();
+        var outbox = recorded.outbox();
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("status", "QUEUED");
+        payload.put("eventId", outbox.getEventId());
+        payload.put("eventType", outbox.getEventType());
+        payload.put("subject", outbox.getSubject());
+        payload.put("accountStatus", outbox.getAccountStatus());
+        payload.put("stateVersion", Long.toString(outbox.getStateVersion()));
+        payload.put("revocationVersion", Long.toString(outbox.getRevocationVersion()));
+        payload.put("revokedThrough", outbox.getRevokedThroughSec() == null ? null
+                : SecurityEventSigner.formatUtcSeconds(outbox.getRevokedThroughSec()));
+        payload.put("deliveryIds", recorded.deliveryIds());
+        payload.put("idempotentReplay", recorded.idempotentReplay());
+        return response(200, payload);
+    }
+
+    @GET
+    @Path("security-events/deliveries/{deliveryId}")
+    public Response securityEventDelivery(@PathParam("deliveryId") String deliveryId) {
+        var caller = authorize();
+        if (deliveryId == null || !DELIVERY_ID.matcher(deliveryId).matches()) {
+            return failure(400, "delivery_id_invalid");
+        }
+        var view = securityEvents().getDelivery(session, caller.realm(), deliveryId);
+        if (view == null) return failure(404, "not_found");
+        var d = view.delivery();
+        var o = view.outbox();
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("deliveryId", d.getDeliveryId());
+        payload.put("eventId", d.getEventId());
+        payload.put("eventType", o.getEventType());
+        payload.put("subject", o.getSubject());
+        payload.put("targetId", d.getTargetId());
+        payload.put("endpointUrl", d.getEndpointUrl());
+        payload.put("audienceOrigin", d.getAudienceOrigin());
+        payload.put("status", d.getStatus());
+        payload.put("attemptCount", d.getAttemptCount());
+        payload.put("nextAttemptAt", d.getNextAttemptAt());
+        payload.put("lastHttpStatus", d.getLastHttpStatus());
+        payload.put("lastErrorCode", d.getLastErrorCode());
+        payload.put("deliveredAt", d.getDeliveredAt());
+        payload.put("receiverAuditRef", d.getReceiverAuditRef());
+        return response(200, payload);
+    }
+
+    @POST
+    @Path("security-events/deliveries/{deliveryId}/replay")
+    public Response replaySecurityEventDelivery(@PathParam("deliveryId") String deliveryId) {
+        var caller = authorize();
+        if (deliveryId == null || !DELIVERY_ID.matcher(deliveryId).matches()) {
+            return failure(400, "delivery_id_invalid");
+        }
+        var result = securityEvents().replayDelivery(session, caller.realm(), deliveryId);
+        if (result.error() != null) {
+            return switch (result.error()) {
+                case NOT_FOUND -> failure(404, "not_found");
+                case ALREADY_DELIVERED -> failure(409, "already_delivered");
+                case TARGET_NOT_CONFIGURED -> failure(409, "target_not_configured");
+                case DELIVERY_IN_PROGRESS -> failure(409, "delivery_in_progress");
+                case UNAVAILABLE -> failure(503, "unavailable");
+            };
+        }
+        var d = result.delivery();
+        return response(200, Map.of(
+                "status", "QUEUED",
+                "deliveryId", d.getDeliveryId(),
+                "eventId", d.getEventId(),
+                "targetId", d.getTargetId()));
+    }
+
+    private SecurityEventOutboxService securityEvents() {
+        if (outboxOverride != null) return outboxOverride;
+        var factory = session.getKeycloakSessionFactory();
+        if (factory != null && factory.getProviderFactory(EventListenerProvider.class, SecurityEventListenerProviderFactory.ID)
+                instanceof SecurityEventListenerProviderFactory sef) {
+            return sef.outboxService();
+        }
+        return new SecurityEventOutboxService(new SecurityEventConfig(), null, Clock.systemUTC());
     }
 
     private String issueProof(Caller caller, String subject, String channel, String loginRef, String opId,

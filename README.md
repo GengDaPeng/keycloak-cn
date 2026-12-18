@@ -1,8 +1,8 @@
 # Keycloak CN
 
-面向中国大陆部署的 Keycloak 26.8.2 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
+面向中国大陆部署的 Keycloak 26.8.3 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
 
-Keycloak CN extends Keycloak 26.8.2 with an offline Chinese login theme, mainland China phone verification, Tencent Cloud, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
+Keycloak CN extends Keycloak 26.8.3 with an offline Chinese login theme, mainland China phone verification, Tencent Cloud, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
 
 | 功能 | 默认行为 |
 | --- | --- |
@@ -31,12 +31,12 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 **生产导入前务必移除 `realm-cn-example.json` 中的 `users` 示例测试账号段。** 该段会创建带有公开口令的启用账号。
 
 1. 从 [GitHub Releases](https://github.com/GengDaPeng/keycloak-cn/releases) 下载同一版本的 SPI、主题 JAR 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`。
-2. 将两个 JAR 放到 Keycloak **26.8.2** 的 `providers/`，执行 `bin/kc.sh build --db=postgres --health-enabled=true`，然后按部署参数运行 `bin/kc.sh start --optimized`（管理健康端口 `:9000/health/ready` 可直接探活）。
+2. 将两个 JAR 放到 Keycloak **26.8.3** 的 `providers/`，执行 `bin/kc.sh build --db=postgres --health-enabled=true`，然后按部署参数运行 `bin/kc.sh start --optimized`（管理健康端口 `:9000/health/ready` 可直接探活）。
 3. 导入示例 Realm，或选择登录主题 `keycloak-cn`，启用国际化并设置默认语言 `zh-CN`。
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.2-cn.6`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.3-cn.1`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 
@@ -158,6 +158,7 @@ App 通过自己的应用后端（BFF）登录。BFF 在 Keycloak 创建机密�
 - **主体绑定设密/改密**：`POST /password-action/prepare` 签发 `UPDATE_PASSWORD:<ticketId>`，`CnUpdatePasswordAction` 在展示、写盘与 `initiatedActionCanceled` 全链路单胜者校验 `subject` 与新鲜认证，并发首设密按主体加库锁重查凭据防 TOCTOU，同 PG 事务落库只读多值回执属性 `cn_pwd_op`（保留 30 天），并在无密码用户的 SSO 复核场景通过锁定脱敏手机号的短信验证完成首次设密；`GET /password-action/tickets/{ticketId}`（可选 `?subject=...`）优先读缓存并在缓存丢失时回查 PG `cn_pwd_op` 持久回执。
 - **受控会话吊销**：`POST /sessions/revoke-others`（可选 `keepIdpSessionId`，校验归属后仅保留该会话并清除其余在线与离线会话；省略则全清）与 `POST /sessions/revoke-all`（可选 `onlyIdpSessionId` 精确清理单会话；省略则全清在线与离线会话），均触发 OIDC Back-Channel Logout 并记 `LOGOUT` 审计事件。
 - **注册句柄回查**：`GET /registrations/{registrationRef}` 返回 `{"subject":"…"}`（拒绝服务账号）。
+- **中央账号安全事件（`secevent+jwt`）**：通过 `KC_CN_SECURITY_EVENT_TARGETS_FILE`（示例见 [security-event-targets.example.json](examples/security-event-targets.example.json)）与 `KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE`（`0400`/`0600`，`version: 1, kid, alg, privateKeyPem`）注入只读配置文件，未配置时自动停用；捕获 Admin 禁用/启用翻转、删号（含自助删号）、Admin 全量登出/强制改密及私网 `POST /security-events/authorization-revoked`，同事务落自有 JPA 表并由独立后台线程按 `FOR UPDATE SKIP LOCKED` 现签短期（300 秒）18 字段 `secevent+jwt` 广播，支持 `GET /security-events/deliveries/{deliveryId}` 与 `POST /security-events/deliveries/{deliveryId}/replay`（轮询间隔可用 `KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS` 调整，默认 5000ms）。
 
 发码网关明确未发（4xx 且非 408、501、建连前异常、阿里云明确非 `OK` 业务错误码）返回 `503 {"error":"sms_not_sent","deliveryStatus":"NOT_SENT"}` 并按归属安全释放本次预占配额；408、500/502/503/504、超时或缺失业务码返回 `503 {"error":"unavailable","deliveryStatus":"UNKNOWN"}` 并保留配额。`cn-own-phone` 同步接入同一套 5A 配额与投递语义。
 

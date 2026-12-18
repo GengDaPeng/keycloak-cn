@@ -13,6 +13,7 @@ keycloak="$prefix-keycloak"
 mock="$prefix-mock"
 wire="$prefix-wire"
 gateway="$prefix-gateway"
+sec_vol="$prefix-sec"
 mkdir -p "$artifacts/screenshots"
 printf 'E2E evidence: %s\n' "$artifacts"
 
@@ -34,6 +35,9 @@ cleanup() {
   done
   if docker network inspect "$network" >/dev/null 2>&1; then
     docker network rm "$network" >/dev/null || result=1
+  fi
+  if docker volume inspect "$sec_vol" >/dev/null 2>&1; then
+    docker volume rm -f "$sec_vol" >/dev/null || result=1
   fi
   # Remove transient credentials and dependencies on both success and failure.
   if ! python3 - "$artifacts" <<'PYTHON'
@@ -66,6 +70,45 @@ mkdir -p "$runner" "$work/providers" "$work/tmp"
 export TMPDIR="$work/tmp"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -keyout "$TMPDIR/brand.key" -out "$TMPDIR/brand.crt" 2>/dev/null
+openssl genpkey -algorithm ED25519 -out "$TMPDIR/secevent.key" 2>/dev/null
+openssl pkey -in "$TMPDIR/secevent.key" -pubout -out "$TMPDIR/secevent.pub" 2>/dev/null
+export E2E_SECEVENT_PUBKEY_PEM
+E2E_SECEVENT_PUBKEY_PEM=$(cat "$TMPDIR/secevent.pub")
+docker volume create "$sec_vol" >/dev/null
+docker run --rm -i --network none -v "$sec_vol:/run/cn-sec" -v "$TMPDIR:/tmpin:ro" python:3.12-slim python3 - <<'PY'
+import json, os
+from pathlib import Path
+priv = Path("/tmpin/secevent.key").read_text(encoding="utf-8")
+key_doc = {"version": 1, "kid": "e2e-secevent-ed25519", "alg": "EdDSA", "privateKeyPem": priv}
+targets_doc = {
+    "version": 1,
+    "realms": {
+        "cn-example": {
+            "sourceRef": "kc-e2e-main",
+            "issuer": "https://idp.e2e.test/realms/cn-example",
+            "targets": [
+                {
+                    "targetId": "PLATFORM",
+                    "audienceOrigin": "https://platform.e2e.test",
+                    "endpointUrl": "http://mock:9000/mock/security-events/platform",
+                },
+                {
+                    "targetId": "org_0123456789abcdef01234567",
+                    "audienceOrigin": "https://school-a.e2e.test",
+                    "endpointUrl": "http://mock:9000/mock/security-events/school-a",
+                },
+            ],
+        }
+    },
+}
+for name, doc in [("signing-key.json", key_doc), ("targets.json", targets_doc)]:
+    p = Path("/run/cn-sec") / name
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    os.chown(p, 1000, 0)
+    os.chmod(p, 0o600)
+assert (Path("/run/cn-sec/signing-key.json")).stat().st_size > 0
+assert (Path("/run/cn-sec/targets.json")).stat().st_size > 0
+PY
 cp "$here"/{package.json,package-lock.json,browser.mjs,admin-client.mjs} "$runner/"
 ln -s "$here/../../examples" "$work/examples"
 export E2E_THEME_VERSION E2E_KEYCLOAKIFY_VERSION
@@ -168,6 +211,10 @@ docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
 # Keycloak augments this disposable container to discover the newly mounted service implementation.
 start_server -e KC_DB_POOL_INITIAL_SIZE=4 -e KC_DB_POOL_MIN_SIZE=4 -e KC_DB_POOL_MAX_SIZE=4 \
+  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/run/cn-sec/targets.json \
+  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/run/cn-sec/signing-key.json \
+  -e KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS=500 \
+  -v "$sec_vol:/run/cn-sec:ro" \
   -v "$work/captcha-fixture.jar:/opt/keycloak/providers/captcha-fixture.jar:ro" \
   "$image" start --db=postgres --import-realm
 if [[ "$(docker exec "$keycloak" printenv LIQUIBASE_ANALYTICS_ENABLED)" != false ]]; then
@@ -178,17 +225,36 @@ if [[ -n "$(docker exec "$wire" ip -4 route show default)" || -n "$(docker exec 
   printf 'Unexpected default route in Keycloak network namespace\n' >&2
   exit 1
 fi
-# Inject one database failure after the phone and verification flag have been written.
-# Only the disposable rollback-test account is affected.
+# Inject one database failure after the phone and verification flag have been written,
+# plus one security-event outbox failure for the disposable rollback-test account.
 docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
 SELECT id AS test_subject FROM user_entity WHERE username='unverified' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset
 ALTER TABLE user_attribute ADD CONSTRAINT e2e_reject_revision CHECK (user_id <> :'test_subject' OR name <> 'cn_phone_rev');
+SELECT id AS secevt_rollback_subject FROM user_entity WHERE username='secevt-rollback' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset
+ALTER TABLE cn_security_event_outbox ADD CONSTRAINT e2e_reject_secevt_rollback CHECK (subject <> :'secevt_rollback_subject');
 SQL
 E2E_SCREENSHOT_DIR="$artifacts/screenshots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
+# Simulate >300s offline outage for secevt-offline delivery to school-a and verify fresh re-signing on recovery.
+docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
+SELECT id AS secevt_offline_subject FROM user_entity WHERE username='secevt-offline' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset
+UPDATE cn_security_event_outbox
+SET occurred_at_sec = occurred_at_sec - 360, created_at = created_at - 360000
+WHERE subject = :'secevt_offline_subject';
+UPDATE cn_security_event_delivery
+SET next_attempt_at = 0, locked_until = NULL
+WHERE target_id = 'org_0123456789abcdef01234567' AND status <> 'DELIVERED'
+  AND event_id IN (SELECT event_id FROM cn_security_event_outbox WHERE subject = :'secevt_offline_subject');
+SQL
+node "$runner/browser.mjs" --verify-offline-recovery | tee -a "$artifacts/browser.log"
 
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
 [[ "$deadlocks" == 0 ]]
+native_triggers=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND c.relname IN ('user_entity','credential')")
+[[ "$native_triggers" == 0 ]]
+secevt_rb_rows=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT count(*) FROM cn_subject_security_state s JOIN user_entity u ON u.id=s.subject WHERE u.username='secevt-rollback'")
+[[ "$secevt_rb_rows" == 0 ]]
+docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_secevt_rollback"' >/dev/null
 shared_owners=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT count(DISTINCT a.user_id) FROM user_attribute a JOIN user_entity u ON u.id=a.user_id JOIN realm r ON r.id=u.realm_id WHERE r.name='cn-example' AND a.name='phone_number' AND a.value='13900001300'")
 [[ "$shared_owners" == 1 ]]
 docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_revision"' >/dev/null

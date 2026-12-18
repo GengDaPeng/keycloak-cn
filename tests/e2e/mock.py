@@ -51,6 +51,8 @@ class State:
         self.consent_accept_status = 200
         self.consent_linked = {}
         self.webhook_status = {}
+        self.secevent_status = {}
+        self.secevent_log = []
 
     def count(self, label):
         self.counts[label] += 1
@@ -111,7 +113,7 @@ class Mock(BaseHTTPRequestHandler):
             self.raw(200, b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900"><path fill="#24584f" d="M0 0h800v900H0z"/><circle fill="#78cfb3" cx="400" cy="450" r="190"/><path fill="#16534c" d="m290 460 110-140 110 140-110 140z"/></svg>', "image/svg+xml")
         elif path == "/mock/feishu/oauth/v3/token":
             self.token("feishu", query, body)
-        elif path in {"/mock/stats", "/mock/sms", "/mock/control", "/mock/consent-control", "/mock/consent-linked", "/mock/webhook-mode"}:
+        elif path in {"/mock/stats", "/mock/sms", "/mock/control", "/mock/consent-control", "/mock/consent-linked", "/mock/webhook-mode", "/mock/secevent-mode", "/mock/secevent-log"}:
             require(hmac.compare_digest(self.headers.get("X-E2E-Fixture", ""), FIXTURE), "fixture access")
             if path.endswith("/stats"):
                 self.reply(200, dict(STATE.counts))
@@ -130,11 +132,22 @@ class Mock(BaseHTTPRequestHandler):
                 else:
                     STATE.webhook_status[data["phone"]] = int(data["status"])
                 self.reply(200, {})
+            elif path.endswith("/secevent-mode"):
+                data = json.loads(body)
+                if data.get("status") is None:
+                    STATE.secevent_status.pop(data["target"], None)
+                else:
+                    STATE.secevent_status[data["target"]] = int(data["status"])
+                self.reply(200, {})
+            elif path.endswith("/secevent-log"):
+                self.reply(200, list(STATE.secevent_log))
             else:
                 data = json.loads(body)
                 require(data["provider"] in PROVIDERS, "unknown fixture provider")
                 STATE.variants[data["provider"]] = data["variant"]
                 self.reply(200, {})
+        elif path in {"/mock/security-events/platform", "/mock/security-events/school-a"}:
+            self.security_event(path.rsplit("/", 1)[1], body)
         elif path in {"/mock/consent/policies", "/mock/consent/accept", "/mock/consent/linked"}:
             self.consent(path, body)
         elif path == "/mock/aliyun":
@@ -241,6 +254,37 @@ class Mock(BaseHTTPRequestHandler):
             data = json.loads(body)
             STATE.consent_linked[data["registrationRef"]] = data
             self.reply(200, {"status": "LINKED"})
+
+    def security_event(self, target, body):
+        import base64
+        require(self.command == "POST" and self.headers["Content-Type"] == "application/json", "invalid secevent request")
+        require(body == b"{}", "secevent body must be empty JSON object")
+        auth = self.headers.get("Authorization", "")
+        require(auth.startswith("Bearer "), "missing Bearer token")
+        token = auth.removeprefix("Bearer ")
+        parts = token.split(".")
+        require(len(parts) == 3, "invalid compact JWS")
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+        forced = STATE.secevent_status.get(target)
+        audit_ref = "aud_e2e_" + secrets.token_hex(8)
+        STATE.secevent_log.append({
+            "target": target, "token": token, "claims": claims,
+            "status": forced or 200, "auditRef": None if forced else audit_ref,
+        })
+        STATE.count("secevent_" + target)
+        if forced is not None:
+            self.reply(forced, {"error": "forced_" + str(forced)})
+            return
+        self.reply(200, {
+            "data": {
+                "eventId": claims["eventId"],
+                "processingStatus": "APPLIED",
+                "outcome": "UPDATED",
+                "auditRef": audit_ref,
+                "idempotentReplay": False,
+            }
+        })
 
     def authorize(self, provider, query):
         require(self.command == "GET", "authorization must be GET")

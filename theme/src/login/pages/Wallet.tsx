@@ -10,7 +10,7 @@ export function WalletLogin({ kcContext, i18n }: Page<"login-oid4vp.ftl">) {
     const [expired, setExpired] = useState(false);
     useEffect(() => {
         if (!crossDeviceQrCode || !crossDeviceStatusUrl) return;
-        // Use Keycloak 26.8.2's own polling, terminal confirmations and completion redirect.
+        // Use Keycloak 26.8.3's own polling, terminal confirmations and completion redirect.
         const moduleUrl = url.resourcesPath + "/js/authChecker.js";
         void import(/* @vite-ignore */ moduleUrl).then((module) =>
             module.startCrossDeviceStatusPolling(crossDeviceStatusUrl, () => setExpired(true)),
