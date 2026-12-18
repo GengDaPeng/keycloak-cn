@@ -47,6 +47,14 @@ class SecurityEventSignerAndConfigTest {
     private static final Set<PosixFilePermission> MODE_0644 =
             EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
                     PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ);
+    static final Set<PosixFilePermission> MODE_0700 = EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
+    static final Set<PosixFilePermission> MODE_0500 = EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE);
+    private static final Set<PosixFilePermission> MODE_0755 = EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE,
+            PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_EXECUTE,
+            PosixFilePermission.OTHERS_READ, PosixFilePermission.OTHERS_EXECUTE);
     private static final Set<String> EXPECTED_HEADER_KEYS = Set.of("alg", "kid", "typ");
     private static final Set<String> EXPECTED_CLAIM_KEYS = Set.of(
             "iss", "aud", "iat", "exp", "jti",
@@ -68,7 +76,9 @@ class SecurityEventSignerAndConfigTest {
 
     @Test
     void configValidatesStrictSchemaProtectedModeAndHotReloads() throws Exception {
-        Path file = tempDir.resolve("targets.json");
+        Path secDir = Files.createDirectory(tempDir.resolve("sec"));
+        Files.setPosixFilePermissions(secDir, MODE_0755);
+        Path file = secDir.resolve("targets.json");
         String initial = """
                 {
                   "version": 1,
@@ -100,17 +110,30 @@ class SecurityEventSignerAndConfigTest {
         env.put(SecurityEventConfig.ENV_TARGETS_FILE, file.toString());
         var config = new SecurityEventConfig(env::get);
 
-        // RR-011: world/group readable file must be rejected
+        // RR-011: world/group-accessible parent directory (0755) MUST be rejected even for 0600 file!
+        Files.setPosixFilePermissions(file, MODE_0600);
+        assertThrows(IllegalStateException.class, config::load);
+
+        // Enforce owner-only 0700 parent directory, then verify 0644 file is still rejected
+        Files.setPosixFilePermissions(secDir, MODE_0700);
+        Files.setPosixFilePermissions(file, MODE_0644);
         assertThrows(IllegalStateException.class, config::load);
 
         // Symlink to 0600 file must also be rejected
         Files.setPosixFilePermissions(file, MODE_0600);
-        Path symlink = tempDir.resolve("targets-link.json");
+        Path symlink = secDir.resolve("targets-link.json");
         Files.createSymbolicLink(symlink, file);
         var symlinkConfig = new SecurityEventConfig(Map.of(SecurityEventConfig.ENV_TARGETS_FILE, symlink.toString())::get);
         assertThrows(IllegalStateException.class, symlinkConfig::load);
 
-        // 0600 regular file loads cleanly
+        // Symlink parent directory must also be rejected
+        Path symlinkDir = tempDir.resolve("sec-link");
+        Files.createSymbolicLink(symlinkDir, secDir);
+        var symlinkDirConfig = new SecurityEventConfig(
+                Map.of(SecurityEventConfig.ENV_TARGETS_FILE, symlinkDir.resolve("targets.json").toString())::get);
+        assertThrows(IllegalStateException.class, symlinkDirConfig::load);
+
+        // 0600 regular file inside 0700 dir loads cleanly
         var snap = config.load();
         var realmCfg = snap.forRealmIdentity("jwxt-local", "id-1");
         assertNotNull(realmCfg);
@@ -119,6 +142,13 @@ class SecurityEventSignerAndConfigTest {
         assertEquals(2, realmCfg.targets().size());
         assertEquals("https://platform.eduphic.cn", realmCfg.targets().get(0).audienceOrigin());
         assertEquals("https://platform.eduphic.cn/api/v1/auth/security-events", realmCfg.targets().get(0).audience());
+
+        // 0500 read-only owner-only directory with 0400 file also loads cleanly
+        Files.setPosixFilePermissions(file, MODE_0400);
+        Files.setPosixFilePermissions(secDir, MODE_0500);
+        assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
+        Files.setPosixFilePermissions(secDir, MODE_0700);
+        Files.setPosixFilePermissions(file, MODE_0600);
 
         // Hot-reload after adding a second school target with 0400 read-only permissions
         String updated = """
@@ -156,15 +186,23 @@ class SecurityEventSignerAndConfigTest {
         assertEquals(3, config.load().forRealmIdentity("jwxt-local", null).targets().size());
         Files.setPosixFilePermissions(file, MODE_0600);
 
-        // RR-011: atomic rename rotation (new inode, even with identical mtime!) reloads cleanly via single-FD O_NOFOLLOW
+        // RR-011: atomic rename rotation (new inode, even with identical mtime!) reloads cleanly via SecureDirectoryStream + open-FD pin
         FileTime preservedTime = Files.getLastModifiedTime(file);
-        Path staged = tempDir.resolve("targets.json.tmp");
+        Path staged = secDir.resolve("targets.json.tmp");
         Files.writeString(staged, initial, StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(staged, MODE_0400);
         Files.setLastModifiedTime(staged, preservedTime);
         Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
         Files.setPosixFilePermissions(file, MODE_0600);
+
+        // RR-009: after warm-up, chmod 0644 or deleting manifest MUST fail closed (never return stale cached snapshot!)
+        Files.setPosixFilePermissions(file, MODE_0644);
+        assertThrows(IllegalStateException.class, config::load);
+        Files.setPosixFilePermissions(file, MODE_0600);
+        assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
+        Files.delete(file);
+        assertThrows(IllegalStateException.class, config::load);
     }
 
     @Test
@@ -289,7 +327,9 @@ class SecurityEventSignerAndConfigTest {
     void signerEnforcesProtectedPermissionsHotRotatesAndRejectsNonP256EcCurve() throws Exception {
         KeyPair kp1 = generateKeyPair("EdDSA");
         KeyPair kp2 = generateKeyPair("EdDSA");
-        Path keyFile = tempDir.resolve("signing.json");
+        Path secDir = Files.createDirectory(tempDir.resolve("key-sec"));
+        Files.setPosixFilePermissions(secDir, MODE_0700);
+        Path keyFile = secDir.resolve("signing.json");
         Files.writeString(keyFile, keyFileJson("kid-v1", "EdDSA", kp1), StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(keyFile, MODE_0644);
 
@@ -317,7 +357,7 @@ class SecurityEventSignerAndConfigTest {
         verifyJws(t1.compactJws(), "EdDSA", kp1.getPublic());
 
         // Rotate key via atomic rename with 0400 permissions (RR-011)
-        Path stagedKey = tempDir.resolve("signing.json.tmp");
+        Path stagedKey = secDir.resolve("signing.json.tmp");
         Files.writeString(stagedKey, keyFileJson("kid-v2", "EdDSA", kp2), StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(stagedKey, MODE_0400);
         Files.move(stagedKey, keyFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -350,6 +390,11 @@ class SecurityEventSignerAndConfigTest {
     }
 
     static Path writeProtectedFile(Path path, String content) throws Exception {
+        Path parent = path.toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+            Files.setPosixFilePermissions(parent, MODE_0700);
+        }
         Files.writeString(path, content, StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(path, MODE_0600);
         return path;

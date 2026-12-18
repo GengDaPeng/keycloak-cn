@@ -6,15 +6,21 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -53,6 +59,10 @@ final class SecurityEventConfig {
             EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
     private static final Set<PosixFilePermission> ALLOWED_0400 =
             EnumSet.of(PosixFilePermission.OWNER_READ);
+    private static final Set<PosixFilePermission> ALLOWED_DIR_0700 = EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE);
+    private static final Set<PosixFilePermission> ALLOWED_DIR_0500 = EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE);
     private static final Logger LOG = Logger.getLogger(SecurityEventConfig.class);
 
     record Target(String targetId, String endpointUrl, String audienceOrigin) {
@@ -85,7 +95,7 @@ final class SecurityEventConfig {
         }
     }
 
-    record FileStamp(Object fileKey, java.time.Instant mtime, long size) {}
+    record FileStamp(Object fileKey, Instant mtime, Instant ctime, long size) {}
 
     record ProtectedFileContent(FileStamp stamp, String content) {}
 
@@ -143,10 +153,10 @@ final class SecurityEventConfig {
             cached = new Cached(path, loaded.stamp(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
+            // Fail closed on read/mode/parse failure even after warm-up so withdrawn or broken manifests
+            // never keep stale endpoints authorized for dispatch or replay (RR-009).
+            cached = null;
             LOG.errorf("cn_security_event_targets_load_failed error=%s", e.getMessage());
-            if (current != null && current.path().equals(path)) {
-                return current.snapshot();
-            }
             throw new IllegalStateException("Failed to load security event targets configuration", e);
         }
     }
@@ -157,52 +167,160 @@ final class SecurityEventConfig {
     }
 
     /**
-     * Reads a protected file using a single {@code O_NOFOLLOW} {@link FileChannel} with streaming byte cap
-     * and pre/post inode + permission + mtime verification so atomic file swaps or chmod races cannot slip
-     * past validation.
+     * Reads a protected file inside an enforced owner-only ({@code 0700}/{@code 0500}, non-symlink) parent
+     * directory using {@link SecureDirectoryStream} ({@code dirfd} + {@code openat(O_RDONLY|O_NOFOLLOW)} +
+     * {@code fstatat(AT_SYMLINK_NOFOLLOW)}) when available, capping bytes on the open channel and verifying
+     * pre/post {@code (fileKey, mtime, ctime, size, 0600/0400, owner)} WHILE the channel remains open so
+     * the kernel pins the opened inode throughout verification.
      */
     static ProtectedFileContent readProtectedFileAtomically(Path path, long maxBytes) throws IOException {
+        Path absPath = path.toAbsolutePath();
+        Path parent = absPath.getParent();
+        Path fileName = absPath.getFileName();
+        if (parent == null || fileName == null) {
+            throw new IllegalArgumentException("Protected configuration path must reside in a dedicated directory");
+        }
+        UserPrincipal parentOwner = verifyProtectedParentDir(parent);
+
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(parent)) {
+            if (ds instanceof SecureDirectoryStream<Path> sds) {
+                for (int attempt = 0; attempt < MAX_ROTATION_RETRIES; attempt++) {
+                    FileStamp pre = inspectInSecureDir(sds, fileName, absPath, parentOwner, maxBytes);
+                    try (SeekableByteChannel ch = sds.newByteChannel(
+                            fileName, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+                        long channelSize = ch.size();
+                        if (channelSize <= 0 || channelSize > maxBytes) {
+                            throw new IllegalArgumentException("Protected configuration file size is out of bounds");
+                        }
+                        byte[] bytes = readBounded(ch, (int) maxBytes);
+                        // Re-verify WHILE ch is still open so the opened inode cannot be freed or reused.
+                        FileStamp post = inspectInSecureDir(sds, fileName, absPath, parentOwner, maxBytes);
+                        if (pre.equals(post) && bytes.length == post.size()) {
+                            return new ProtectedFileContent(post, new String(bytes, StandardCharsets.UTF_8));
+                        }
+                    }
+                }
+                throw new IOException("Protected configuration file changed concurrently during verification");
+            }
+        }
+
+        // Fallback for filesystems without SecureDirectoryStream (e.g., macOS host tests): still enforces
+        // owner-only parent dir, O_NOFOLLOW open, bounded read, and pre/post verification while FD is open.
         for (int attempt = 0; attempt < MAX_ROTATION_RETRIES; attempt++) {
-            FileStamp pre = inspectProtectedStamp(path, maxBytes);
-            byte[] bytes;
-            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            FileStamp pre = inspectProtectedFilePath(absPath, parentOwner, maxBytes);
+            try (FileChannel channel = FileChannel.open(absPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
                 long channelSize = channel.size();
                 if (channelSize <= 0 || channelSize > maxBytes) {
                     throw new IllegalArgumentException("Protected configuration file size is out of bounds");
                 }
-                bytes = readBounded(channel, (int) maxBytes);
-            }
-            FileStamp post = inspectProtectedStamp(path, maxBytes);
-            if (pre.equals(post) && bytes.length == post.size()) {
-                return new ProtectedFileContent(post, new String(bytes, StandardCharsets.UTF_8));
+                byte[] bytes = readBounded(channel, (int) maxBytes);
+                FileStamp post = inspectProtectedFilePath(absPath, parentOwner, maxBytes);
+                if (pre.equals(post) && bytes.length == post.size()) {
+                    return new ProtectedFileContent(post, new String(bytes, StandardCharsets.UTF_8));
+                }
             }
         }
         throw new IOException("Protected configuration file changed concurrently during verification");
     }
 
     static FileStamp inspectProtectedStamp(Path path, long maxBytes) throws IOException {
+        Path absPath = path.toAbsolutePath();
+        Path parent = absPath.getParent();
+        Path fileName = absPath.getFileName();
+        if (parent == null || fileName == null) {
+            throw new IllegalArgumentException("Protected configuration path must reside in a dedicated directory");
+        }
+        UserPrincipal parentOwner = verifyProtectedParentDir(parent);
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(parent)) {
+            if (ds instanceof SecureDirectoryStream<Path> sds) {
+                return inspectInSecureDir(sds, fileName, absPath, parentOwner, maxBytes);
+            }
+        }
+        return inspectProtectedFilePath(absPath, parentOwner, maxBytes);
+    }
+
+    private static UserPrincipal verifyProtectedParentDir(Path parent) throws IOException {
+        PosixFileAttributeView posix = Files.getFileAttributeView(parent, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (posix == null) {
+            BasicFileAttributes basic = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (basic.isSymbolicLink() || !basic.isDirectory()) {
+                throw new IllegalArgumentException("Protected configuration parent must be a real directory");
+            }
+            return null;
+        }
+        PosixFileAttributes attrs = posix.readAttributes();
+        if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+            throw new IllegalArgumentException("Protected configuration parent must be a real non-symlink directory");
+        }
+        Set<PosixFilePermission> perms = attrs.permissions();
+        if (!perms.equals(ALLOWED_DIR_0700) && !perms.equals(ALLOWED_DIR_0500)) {
+            throw new IllegalArgumentException("Protected configuration parent directory mode must be 0700 or 0500");
+        }
+        return attrs.owner();
+    }
+
+    private static FileStamp inspectInSecureDir(
+            SecureDirectoryStream<Path> sds,
+            Path fileName,
+            Path fullPath,
+            UserPrincipal parentOwner,
+            long maxBytes) throws IOException {
+        PosixFileAttributeView posix = sds.getFileAttributeView(fileName, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (posix == null) {
+            return inspectProtectedFilePath(fullPath, parentOwner, maxBytes);
+        }
+        PosixFileAttributes attrs = posix.readAttributes();
+        validatePosixFileAttrs(attrs, parentOwner, maxBytes);
+        Instant ctime = readUnixCtime(fullPath);
+        return new FileStamp(attrs.fileKey(), attrs.lastModifiedTime().toInstant(), ctime, attrs.size());
+    }
+
+    private static FileStamp inspectProtectedFilePath(Path path, UserPrincipal parentOwner, long maxBytes) throws IOException {
         PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         BasicFileAttributes attrs;
         if (posix != null) {
             PosixFileAttributes pAttrs = posix.readAttributes();
-            Set<PosixFilePermission> perms = pAttrs.permissions();
-            if (!perms.equals(ALLOWED_0600) && !perms.equals(ALLOWED_0400)) {
-                throw new IllegalArgumentException("Protected configuration file mode must be 0600 or 0400");
-            }
+            validatePosixFileAttrs(pAttrs, parentOwner, maxBytes);
             attrs = pAttrs;
         } else {
             attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+                throw new IllegalArgumentException("Protected configuration path must be a regular non-symlink file");
+            }
+            if (attrs.size() <= 0 || attrs.size() > maxBytes) {
+                throw new IllegalArgumentException("Protected configuration file size is out of bounds");
+            }
         }
+        Instant ctime = readUnixCtime(path);
+        return new FileStamp(attrs.fileKey(), attrs.lastModifiedTime().toInstant(), ctime, attrs.size());
+    }
+
+    private static void validatePosixFileAttrs(PosixFileAttributes attrs, UserPrincipal parentOwner, long maxBytes) {
         if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
             throw new IllegalArgumentException("Protected configuration path must be a regular non-symlink file");
+        }
+        Set<PosixFilePermission> perms = attrs.permissions();
+        if (!perms.equals(ALLOWED_0600) && !perms.equals(ALLOWED_0400)) {
+            throw new IllegalArgumentException("Protected configuration file mode must be 0600 or 0400");
+        }
+        if (parentOwner != null && !Objects.equals(parentOwner, attrs.owner())) {
+            throw new IllegalArgumentException("Protected configuration file owner must match its parent directory owner");
         }
         if (attrs.size() <= 0 || attrs.size() > maxBytes) {
             throw new IllegalArgumentException("Protected configuration file size is out of bounds");
         }
-        return new FileStamp(attrs.fileKey(), attrs.lastModifiedTime().toInstant(), attrs.size());
     }
 
-    private static byte[] readBounded(FileChannel channel, int maxBytes) throws IOException {
+    private static Instant readUnixCtime(Path path) {
+        try {
+            Object val = Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS);
+            return val instanceof FileTime ft ? ft.toInstant() : Instant.EPOCH;
+        } catch (UnsupportedOperationException | IOException | IllegalArgumentException e) {
+            return Instant.EPOCH;
+        }
+    }
+
+    private static byte[] readBounded(SeekableByteChannel channel, int maxBytes) throws IOException {
         var out = new ByteArrayOutputStream();
         ByteBuffer buf = ByteBuffer.allocate(Math.min(8192, maxBytes + 1));
         int total = 0;

@@ -201,6 +201,8 @@ targets_file.write_text(json.dumps({
 for path in (key_file, targets_file):
     os.chown(path, 1000, 1000)
     os.chmod(path, 0o400)
+os.chown(sec, 1000, 1000)
+os.chmod(sec, 0o500)
 ' < "$artifacts/secevent-priv.pem"
 rm -f "$artifacts/secevent-priv.pem"
 
@@ -212,6 +214,8 @@ p = Path("/sec/targets-bad.json")
 p.write_text("{not valid json", encoding="utf-8")
 os.chown(p, 1000, 1000)
 os.chmod(p, 0o400)
+os.chown("/sec", 1000, 1000)
+os.chmod("/sec", 0o500)
 '
 start_server() {
   docker run -d --name "$keycloak" --network "container:$wire" \

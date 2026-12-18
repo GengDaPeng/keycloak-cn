@@ -1,6 +1,7 @@
 package io.github.gengdapeng.keycloakcn;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.FlushModeType;
 import jakarta.persistence.LockModeType;
 import java.time.Clock;
 import java.util.List;
@@ -35,12 +36,28 @@ final class SecurityEventStore {
 
     record AuthorizationRevokedResult(AuthorizationRevokedStatus status, SecurityEventModels.RecordedEvent event) {}
 
+    @FunctionalInterface
+    interface CommittedEnabledReader {
+        /**
+         * Reads the authoritative pre-commit {@code user_entity.enabled} inside the subject advisory lock
+         * without flushing the caller's uncommitted dirty entity state. Returns {@code null} only if this
+         * transaction already flushed {@code user_entity} or on non-PostgreSQL fallbacks.
+         */
+        Boolean readCommittedEnabled(EntityManager em, String realmId, String subject);
+    }
+
     private final Clock clock;
     private final Runnable onCommitWakeup;
+    private final CommittedEnabledReader committedEnabledReader;
 
     SecurityEventStore(Clock clock, Runnable onCommitWakeup) {
+        this(clock, onCommitWakeup, SecurityEventStore::readPostgresCommittedEnabled);
+    }
+
+    SecurityEventStore(Clock clock, Runnable onCommitWakeup, CommittedEnabledReader committedEnabledReader) {
         this.clock = Objects.requireNonNull(clock);
         this.onCommitWakeup = onCommitWakeup == null ? () -> {} : onCommitWakeup;
+        this.committedEnabledReader = Objects.requireNonNull(committedEnabledReader);
     }
 
     SecurityEventModels.RecordedEvent recordAccountStatusFlip(
@@ -183,8 +200,13 @@ final class SecurityEventStore {
 
         switch (eventType) {
             case ACCOUNT_DISABLED -> {
-                // Suppress concurrent duplicate Admin PUTs that both read enabled=true before acquiring the subject lock.
-                if (currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
+                // Inside pg_advisory_xact_lock, compare against the authoritative committed user_entity.enabled:
+                // - suppresses concurrent overlapping Admin PUTs (true->false) where a winner already committed false;
+                // - still emits a real flip when persisted cn_subject_security_state drifted stale.
+                Boolean committedEnabled = committedEnabledReader.readCommittedEnabled(em, realmId, subject);
+                if (committedEnabled != null) {
+                    if (!committedEnabled) return null;
+                } else if (currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
                     return null;
                 }
                 nextStatus = SecurityEventModels.AccountStatus.DISABLED;
@@ -193,7 +215,10 @@ final class SecurityEventStore {
                 nextRevokedThrough = monotonicTimestamp(currentRevokedThrough, occurredAtSec);
             }
             case ACCOUNT_ENABLED -> {
-                if (currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
+                Boolean committedEnabled = committedEnabledReader.readCommittedEnabled(em, realmId, subject);
+                if (committedEnabled != null) {
+                    if (committedEnabled) return null;
+                } else if (currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
                     return null;
                 }
                 nextStatus = SecurityEventModels.AccountStatus.ENABLED;
@@ -366,20 +391,43 @@ final class SecurityEventStore {
         return Crypto.sha256(realmId + "\n" + callerClientId + "\n" + operationId);
     }
 
+    static Boolean readPostgresCommittedEnabled(EntityManager em, String realmId, String subject) {
+        if (!isPostgres(em)) return null;
+        List<?> rows = em.createNativeQuery(
+                        "select enabled, (pg_current_xact_id_if_assigned() is not null and age(xmin) = 0) "
+                                + "from user_entity where id = ?1 and realm_id = ?2")
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter(1, subject)
+                .setParameter(2, realmId)
+                .getResultList();
+        if (rows.isEmpty()) return null;
+        Object first = rows.getFirst();
+        if (!(first instanceof Object[] cols) || cols.length < 2) return null;
+        if (Boolean.TRUE.equals(cols[1])) {
+            // Current transaction already flushed user_entity; fall back to snapshot comparison.
+            return null;
+        }
+        return cols[0] instanceof Boolean b ? b : null;
+    }
+
     static void lockSubjectState(EntityManager em, String realmId, String subject) {
         lockAdvisoryKey(em, "cn:sec-state:" + realmId + ":" + subject);
     }
 
     private static void lockAdvisoryKey(EntityManager em, String lockKey) {
-        var emf = em.getEntityManagerFactory();
-        if (emf != null) {
-            var sfi = emf.unwrap(SessionFactoryImplementor.class);
-            if (sfi != null && sfi.getJdbcServices().getDialect() instanceof PostgreSQLDialect) {
-                em.createNativeQuery("select 1 from pg_advisory_xact_lock(hashtextextended(:lockKey, 0))", Integer.class)
-                        .setParameter("lockKey", lockKey)
-                        .getSingleResult();
-            }
+        if (isPostgres(em)) {
+            em.createNativeQuery("select 1 from pg_advisory_xact_lock(hashtextextended(:lockKey, 0))", Integer.class)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("lockKey", lockKey)
+                    .getSingleResult();
         }
+    }
+
+    private static boolean isPostgres(EntityManager em) {
+        var emf = em.getEntityManagerFactory();
+        if (emf == null) return false;
+        var sfi = emf.unwrap(SessionFactoryImplementor.class);
+        return sfi != null && sfi.getJdbcServices().getDialect() instanceof PostgreSQLDialect;
     }
 
     private static long monotonicTimestamp(Long previousSec, long occurredAtSec) {

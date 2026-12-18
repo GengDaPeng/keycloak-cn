@@ -68,6 +68,7 @@ class SecurityEventOutboxAndListenerTest {
     private final List<KeycloakTransaction> enlisted = new ArrayList<>();
     private final List<KeycloakTransaction> afterCompletions = new ArrayList<>();
     private final AtomicInteger wakeupCount = new AtomicInteger();
+    private final AtomicReference<Boolean> committedUserEnabled = new AtomicReference<>(Boolean.TRUE);
 
     private EntityManager em;
     private EntityTransaction jpaTx;
@@ -88,7 +89,9 @@ class SecurityEventOutboxAndListenerTest {
     @BeforeEach
     void setup() throws Exception {
         keyPair = SecurityEventSignerAndConfigTest.generateKeyPair("EdDSA");
-        targetsFile = SecurityEventSignerAndConfigTest.writeProtectedFile(tempDir.resolve("targets.json"), """
+        Path secDir = Files.createDirectory(tempDir.resolve("sec"));
+        Files.setPosixFilePermissions(secDir, SecurityEventSignerAndConfigTest.MODE_0700);
+        targetsFile = SecurityEventSignerAndConfigTest.writeProtectedFile(secDir.resolve("targets.json"), """
                 {
                   "version": 1,
                   "realms": [
@@ -113,7 +116,7 @@ class SecurityEventOutboxAndListenerTest {
                 }
                 """);
         keyFile = SecurityEventSignerAndConfigTest.writeProtectedFile(
-                tempDir.resolve("key.json"),
+                secDir.resolve("key.json"),
                 SecurityEventSignerAndConfigTest.keyFileJson("kid-e2e", "EdDSA", keyPair));
 
         Map<String, String> env = Map.of(
@@ -121,7 +124,7 @@ class SecurityEventOutboxAndListenerTest {
                 SecurityEventConfig.ENV_SIGNING_KEY_FILE, keyFile.toString());
         config = new SecurityEventConfig(env::get);
         signer = new SecurityEventSigner(env::get);
-        store = new SecurityEventStore(clock, wakeupCount::incrementAndGet);
+        store = new SecurityEventStore(clock, wakeupCount::incrementAndGet, (e, rId, sub) -> committedUserEnabled.get());
 
         em = mock(EntityManager.class);
         jpaTx = mock(EntityTransaction.class);
@@ -270,6 +273,7 @@ class SecurityEventOutboxAndListenerTest {
         when(humanUser.isEnabled()).thenReturn(false);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "true", "updated_enabled", "false")), false);
+        committedUserEnabled.set(false);
         commitHooks();
 
         assertEquals(1, outbox.size());
@@ -288,6 +292,7 @@ class SecurityEventOutboxAndListenerTest {
         when(humanUser.isEnabled()).thenReturn(true);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        committedUserEnabled.set(true);
         commitHooks();
         assertEquals(2, outbox.size());
         var ev2 = latestOutbox();
@@ -375,12 +380,16 @@ class SecurityEventOutboxAndListenerTest {
     }
 
     @Test
-    void rr002ConcurrentAdminFlipDeduplicatesAndPermanentLockoutKeepsStateAligned() {
-        // 1. Two overlapping concurrent Admin PUTs both carrying previous_enabled=true -> updated_enabled=false
-        //    must serialize behind pg_advisory_xact_lock and produce ONLY ONE ACCOUNT_DISABLED (v1, rev1).
+    void rr002SerializedCommittedEnabledDeduplicatesConcurrentPutsAndAllowsStaleSnapshotFlip() {
+        // 1. Two overlapping concurrent Admin PUTs both carrying previous_enabled=true -> updated_enabled=false:
+        //    T1 sees committed user_entity.enabled=true -> emits ACCOUNT_DISABLED (v1, rev1) & commits enabled=false;
+        //    T2 wakes up inside pg_advisory_xact_lock, sees committed user_entity.enabled=false -> SUPPRESSED!
+        long t1 = clock.instant().getEpochSecond();
         when(humanUser.isEnabled()).thenReturn(false);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "true", "updated_enabled", "false")), false);
+        committedUserEnabled.set(false);
+        commitHooks();
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "true", "updated_enabled", "false")), false);
         commitHooks();
@@ -388,12 +397,15 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals(1L, latestOutbox().getStateVersion());
         assertEquals(1L, latestOutbox().getRevocationVersion());
 
-        // 2. Two overlapping concurrent Admin PUTs both carrying previous_enabled=false -> updated_enabled=true
-        //    must emit ONLY ONE ACCOUNT_ENABLED (v2, rev1).
+        // 2. Two overlapping concurrent Admin PUTs both carrying previous_enabled=false -> updated_enabled=true:
+        //    T1 sees committed enabled=false -> emits ACCOUNT_ENABLED (v2, rev1) & commits enabled=true;
+        //    T2 wakes up, sees committed enabled=true -> SUPPRESSED!
         clock.advance(10);
         when(humanUser.isEnabled()).thenReturn(true);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        committedUserEnabled.set(true);
+        commitHooks();
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
         commitHooks();
@@ -401,50 +413,43 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals(2L, latestOutbox().getStateVersion());
         assertEquals(1L, latestOutbox().getRevocationVersion());
 
-        // 3. Temporary brute-force lockout does NOT flip enabled and MUST emit ZERO events.
-        Event tempLock = new Event();
-        tempLock.setType(EventType.USER_DISABLED_BY_TEMPORARY_LOCKOUT);
-        tempLock.setRealmId(REALM_ID);
-        tempLock.setUserId("user-1");
-        listener.onEvent(tempLock);
-        assertEquals(2, outbox.size(), "Temporary lockout must emit zero security events");
-
-        // 4. Native permanent brute-force lockout (calls user.setEnabled(false)) IS captured as ACCOUNT_DISABLED
-        //    so central state never drifts from Keycloak's enabled flag.
-        clock.advance(20);
-        long tLock = clock.instant().getEpochSecond();
+        // 3. Stale cn_subject_security_state (already ENABLED v2) after user was disabled outside outbox capture
+        //    (e.g. manifest temporarily omitted realm OR native permanent lockout — RR-019 confirms lockout emits zero events):
+        //    DB user_entity.enabled is now false while persisted snapshot stays ENABLED!
+        committedUserEnabled.set(false);
         when(humanUser.isEnabled()).thenReturn(false);
         Event permLock = new Event();
         permLock.setType(EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT);
         permLock.setRealmId(REALM_ID);
         permLock.setUserId("user-1");
         listener.onEvent(permLock);
-        commitHooks();
-        assertEquals(3, outbox.size());
-        var lockedEv = latestOutbox();
-        assertEquals("ACCOUNT_DISABLED", lockedEv.getEventType());
-        assertEquals("DISABLED", lockedEv.getAccountStatus());
-        assertEquals(3L, lockedEv.getStateVersion());
-        assertEquals(2L, lockedEv.getRevocationVersion());
-        assertEquals(tLock, lockedEv.getRevokedThroughSec());
+        assertEquals(2, outbox.size(), "RR-019: permanent brute-force lockout must remain out of outbound trigger scope");
 
-        // 5. Ordinary profile edit while locked emits ZERO events.
+        // Ordinary profile edit while drifted emits ZERO events
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1", null), false);
-        assertEquals(3, outbox.size());
+        assertEquals(2, outbox.size());
 
-        // 6. Admin re-enables user -> transitions DISABLED -> ENABLED cleanly and preserves revocation boundary.
-        clock.advance(10);
+        // Real Admin re-enable (false -> true) checks committed user_entity.enabled (false != true) inside lock
+        // and MUST emit ACCOUNT_ENABLED (v3, rev1, revokedThrough=t1) even though snapshot was already ENABLED!
+        clock.advance(20);
         when(humanUser.isEnabled()).thenReturn(true);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        committedUserEnabled.set(true);
         commitHooks();
-        assertEquals(4, outbox.size());
+        assertEquals(3, outbox.size(), "Real Admin false->true flip with stale ENABLED snapshot must NOT be suppressed");
         var reEnabled = latestOutbox();
         assertEquals("ACCOUNT_ENABLED", reEnabled.getEventType());
         assertEquals("ENABLED", reEnabled.getAccountStatus());
-        assertEquals(4L, reEnabled.getStateVersion());
-        assertEquals(2L, reEnabled.getRevocationVersion());
-        assertEquals(tLock, reEnabled.getRevokedThroughSec());
+        assertEquals(3L, reEnabled.getStateVersion());
+        assertEquals(1L, reEnabled.getRevocationVersion());
+        assertEquals(t1, reEnabled.getRevokedThroughSec());
+
+        // A concurrent duplicate Admin PUT (false -> true) waking up right after still deduplicates cleanly!
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
+                Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        commitHooks();
+        assertEquals(3, outbox.size());
     }
 
     @Test
@@ -471,7 +476,8 @@ class SecurityEventOutboxAndListenerTest {
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/consents/jwxt-web", null), false);
         for (EventType type : List.of(
                 EventType.LOGOUT, EventType.UPDATE_PASSWORD, EventType.UPDATE_PROFILE,
-                EventType.REVOKE_GRANT, EventType.LOGIN, EventType.DELETE_ACCOUNT)) {
+                EventType.REVOKE_GRANT, EventType.LOGIN, EventType.DELETE_ACCOUNT,
+                EventType.USER_DISABLED_BY_TEMPORARY_LOCKOUT, EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT)) {
             Event ev = new Event();
             ev.setType(type);
             ev.setRealmId(REALM_ID);
@@ -803,8 +809,9 @@ class SecurityEventOutboxAndListenerTest {
         var sentUrls = new ArrayList<String>();
         var dispatcher = new SecurityEventDispatcher(config, signer, (url, bearer) -> {
             sentUrls.add(url);
+            String eventId = decodeClaims(bearer).get("eventId").asText();
             return new SecurityEventDispatcher.HttpResult(200,
-                    "{\"code\":\"OK\",\"data\":{\"eventId\":\"" + ev.getEventId() + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_plat_ok\"}}");
+                    "{\"code\":\"OK\",\"data\":{\"eventId\":\"" + eventId + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_plat_ok\"}}");
         }, clock, base -> base);
 
         runAllReadySingleClaims(dispatcher);
@@ -823,6 +830,19 @@ class SecurityEventOutboxAndListenerTest {
         // Manual replay while target is still removed MUST return TARGET_NOT_CONFIGURED
         assertEquals(SecurityEventStore.ReplayOutcome.TARGET_NOT_CONFIGURED,
                 store.replayDelivery(session, realm, config, schoolDlv.getDeliveryId()));
+
+        // RR-009: Warm manifest withdrawal/corruption MUST fail closed for BOTH dispatch and replay (never use stale cache)!
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/reset-password", null), false);
+        commitHooks();
+        var secondEv = latestOutbox();
+        var secondPlatDlv = deliveries.values().stream()
+                .filter(d -> secondEv.getEventId().equals(d.getEventId()) && "PLATFORM".equals(d.getTargetId()))
+                .findFirst().orElseThrow();
+        Files.writeString(targetsFile, "{broken json", StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(targetsFile, FileTime.from(Instant.now().plusSeconds(22)));
+        assertTrue(dispatcher.claimBatchInSession(session, 1).isEmpty(), "Corrupt manifest after warm-up must skip claim (fail closed)");
+        assertEquals(SecurityEventStore.ReplayOutcome.TARGET_NOT_CONFIGURED,
+                store.replayDelivery(session, realm, config, secondPlatDlv.getDeliveryId()));
 
         // Re-adding SCHOOL_A to Realm A lets replay succeed and deliver to the restored endpoint
         SecurityEventSignerAndConfigTest.writeProtectedFile(targetsFile, """
@@ -854,7 +874,65 @@ class SecurityEventOutboxAndListenerTest {
                 store.replayDelivery(session, realm, config, schoolDlv.getDeliveryId()));
         runAllReadySingleClaims(dispatcher);
         assertEquals("DELIVERED", schoolDlv.getStatus());
-        assertEquals("https://school-a-restored.eduphic.cn/api/v1/auth/security-events", sentUrls.getLast());
+        assertTrue(sentUrls.contains("https://school-a-restored.eduphic.cn/api/v1/auth/security-events"));
+    }
+
+    @Test
+    void rr009ClaimLoadsConfigAfterAcquiringRowLockSoReplayRouteCannotBeOverwritten() throws Exception {
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/logout", null), false);
+        commitHooks();
+        var schoolDlv = deliveries.values().stream().filter(d -> SCHOOL_A.equals(d.getTargetId())).findFirst().orElseThrow();
+        deliveries.values().stream().filter(d -> "PLATFORM".equals(d.getTargetId())).findFirst().orElseThrow().setStatus("DELIVERED");
+
+        // Spy config to verify config.load() is invoked strictly AFTER selectClaimableDeliveryIds (row lock acquisition):
+        // simulate ops rotating targetsFile + calling replayDelivery() right as the row lock becomes available.
+        var spyConfig = spy(config);
+        var dispatcher = new SecurityEventDispatcher(spyConfig, signer,
+                (url, bearer) -> new SecurityEventDispatcher.HttpResult(503, "{}"), clock, base -> base);
+
+        // Warm cache with OLD route first
+        assertNotNull(spyConfig.load());
+        // Simulate ops updating manifest to NEW route right as selectClaimableDeliveryIds acquires the row lock
+        when(em.createQuery(anyString(), eq(String.class))).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            TypedQuery<String> q = mock(TypedQuery.class);
+            when(q.setParameter(anyString(), any())).thenReturn(q);
+            when(q.setMaxResults(anyInt())).thenReturn(q);
+            when(q.getResultList()).thenAnswer(r -> {
+                SecurityEventSignerAndConfigTest.writeProtectedFile(targetsFile, """
+                        {
+                          "version": 1,
+                          "realms": [
+                            {
+                              "realm": "jwxt-local",
+                              "sourceRef": "kc-central-main",
+                              "issuer": "https://idp.eduphic.cn/realms/jwxt-local",
+                              "targets": [
+                                {
+                                  "targetId": "PLATFORM",
+                                  "endpointUrl": "https://platform.eduphic.cn/api/v1/auth/security-events",
+                                  "audienceOrigin": "https://platform.eduphic.cn"
+                                },
+                                {
+                                  "targetId": "org_0123456789abcdef01234567",
+                                  "endpointUrl": "https://school-a-post-lock.eduphic.cn/api/v1/auth/security-events",
+                                  "audienceOrigin": "https://school-a-post-lock.eduphic.cn"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                        """);
+                Files.setLastModifiedTime(targetsFile, FileTime.from(Instant.now().plusSeconds(30)));
+                return List.of(schoolDlv.getDeliveryId());
+            });
+            return q;
+        });
+
+        var claimed = dispatcher.claimBatchInSession(session, 1);
+        assertEquals(1, claimed.size());
+        assertEquals("https://school-a-post-lock.eduphic.cn/api/v1/auth/security-events", claimed.getFirst().endpointUrl());
+        assertEquals("https://school-a-post-lock.eduphic.cn/api/v1/auth/security-events", schoolDlv.getEndpointUrl());
     }
 
     @Test

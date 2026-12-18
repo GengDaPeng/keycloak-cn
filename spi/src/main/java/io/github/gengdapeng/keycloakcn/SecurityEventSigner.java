@@ -141,6 +141,7 @@ final class SecurityEventSigner {
             cached = new CachedKey(path, loaded.stamp(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
+            cached = null;
             LOG.error("cn_security_event_signing_key_load_failed");
             throw new IllegalStateException("Failed to load security event signing key");
         }

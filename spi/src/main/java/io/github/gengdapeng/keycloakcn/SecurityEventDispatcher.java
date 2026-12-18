@@ -383,11 +383,7 @@ final class SecurityEventDispatcher {
     }
 
     List<ClaimedDelivery> claimBatchInSession(KeycloakSession session, int limit) {
-        SecurityEventConfig.Snapshot liveCfg;
-        try {
-            liveCfg = config.load();
-        } catch (RuntimeException e) {
-            LOG.errorf("cn_security_event_claim_skipped_config_unavailable error=%s", e.getMessage());
+        if (!config.isTargetsConfigured()) {
             return List.of();
         }
 
@@ -396,12 +392,24 @@ final class SecurityEventDispatcher {
         long leaseUntil = nowSec + LEASE_SECONDS;
         var claimed = new ArrayList<ClaimedDelivery>(limit);
         for (int round = 0; round < MAX_DELIVERIES_PER_DRAIN && claimed.isEmpty(); round++) {
+            // Acquire FOR UPDATE SKIP LOCKED BEFORE loading live config so claim and replay serialize
+            // strictly on the delivery row lock and a worker can never overwrite a newer replay's route (RR-009).
             List<String> ids = selectClaimableDeliveryIds(em, nowSec, limit);
             if (ids.isEmpty()) break;
+
+            SecurityEventConfig.Snapshot liveCfg;
+            try {
+                liveCfg = config.load();
+            } catch (RuntimeException e) {
+                LOG.errorf("cn_security_event_claim_skipped_config_unavailable error=%s", e.getMessage());
+                return List.of();
+            }
+
             boolean quarantinedAny = false;
             for (String id : ids) {
                 SecurityEventDeliveryEntity d = em.find(SecurityEventDeliveryEntity.class, id);
                 if (d == null) continue;
+                em.refresh(d);
                 SecurityEventOutboxEntity o = em.find(SecurityEventOutboxEntity.class, d.getEventId());
                 if (o == null) continue;
 
