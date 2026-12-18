@@ -87,14 +87,6 @@ final class SecurityEventOutboxService {
 
     void markPermanentLockout(KeycloakSession session, RealmModel realm, String subject) {
         if (config.isDisabled()) return;
-        SecurityEventConfig.TargetsConfig targets;
-        try {
-            targets = config.loadTargetsOrDisabled();
-        } catch (RuntimeException e) {
-            LOG.warnf(e, "Skipping permanent-lockout marker due to invalid security-event config in realm=%s", realm.getName());
-            return;
-        }
-        if (targets == null || !targets.realms().containsKey(realm.getName())) return;
         var em = entityManager(session);
         advisoryLock(em, "cn:sec-state:" + realm.getId() + ":" + subject);
         var state = em.find(SubjectSecurityStateEntity.class, new SubjectSecurityStateId(realm.getId(), subject),

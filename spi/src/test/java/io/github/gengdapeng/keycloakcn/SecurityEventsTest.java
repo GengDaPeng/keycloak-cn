@@ -413,9 +413,15 @@ class SecurityEventsTest {
         // RR-004: Overlapping duplicate enable without permanent lockout is deduped
         assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true));
 
-        // RR-003 + RR-004: Permanent lockout records single-use marker (zero outbox), first Admin re-enable consumes it, duplicate re-enable is deduped
+        // RR-003 + RR-004 + RR-005: Permanent lockout records single-use marker even if signing config is temporarily broken;
+        // once config recovers, first Admin re-enable consumes it and duplicate re-enable is deduped
         int outboxBeforeLock = outboxes.size();
-        service.markPermanentLockout(kcSession, realm, "sub-1");
+        Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-r--r--"));
+        try {
+            service.markPermanentLockout(kcSession, realm, "sub-1");
+        } finally {
+            Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
+        }
         assertEquals(outboxBeforeLock, outboxes.size());
         assertTrue(states.get(new SubjectSecurityStateId("realm-1", "sub-1")).isPermanentLockout());
         clock.advance(30);
