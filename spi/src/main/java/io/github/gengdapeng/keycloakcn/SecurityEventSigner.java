@@ -6,7 +6,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -24,6 +23,7 @@ import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import org.jboss.logging.Logger;
@@ -67,7 +67,7 @@ final class SecurityEventSigner {
 
     record SignedToken(String compactJws, String jti, long iat, long exp, String kid, String alg) {}
 
-    private record CachedKey(Path path, SecurityEventConfig.FileStamp stamp, SigningKey key) {}
+    private record CachedKey(Path path, Object fileKey, String sha256, SigningKey key) {}
 
     private final Function<String, String> env;
     private volatile CachedKey cached;
@@ -131,14 +131,18 @@ final class SecurityEventSigner {
         Path path = Path.of(file.strip());
         CachedKey current = cached;
         try {
-            SecurityEventConfig.FileStamp liveStamp = SecurityEventConfig.inspectProtectedStamp(path, MAX_KEY_BYTES);
-            if (current != null && current.path().equals(path) && current.stamp().equals(liveStamp)) {
-                return current.key();
-            }
+            // Always validate and read bytes through SecureDirectoryStream; key parsed key cache by content
+            // SHA-256 (plus path & fileKey) so same-size/same-mtime in-place rotations take effect immediately (RR-022).
             SecurityEventConfig.ProtectedFileContent loaded =
                     SecurityEventConfig.readProtectedFileAtomically(path, MAX_KEY_BYTES);
+            if (current != null
+                    && current.path().equals(path)
+                    && Objects.equals(current.fileKey(), loaded.stamp().fileKey())
+                    && current.sha256().equals(loaded.sha256())) {
+                return current.key();
+            }
             SigningKey parsed = parseKeyFile(loaded.content());
-            cached = new CachedKey(path, loaded.stamp(), parsed);
+            cached = new CachedKey(path, loaded.stamp().fileKey(), loaded.sha256(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             cached = null;

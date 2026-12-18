@@ -241,10 +241,10 @@ docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
 # Keycloak augments this disposable container to discover the newly mounted service implementation.
 start_server -e KC_DB_POOL_INITIAL_SIZE=4 -e KC_DB_POOL_MIN_SIZE=4 -e KC_DB_POOL_MAX_SIZE=4 \
-  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-sec/targets.json \
-  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/opt/keycloak/conf/cn-sec/signing-key.json \
+  -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/run/cn-sec/targets.json \
+  -e KC_CN_SECURITY_EVENT_SIGNING_KEY_FILE=/run/cn-sec/signing-key.json \
   -e KC_CN_SECURITY_EVENT_POLL_INTERVAL_MS=1000 \
-  -v "$secvol:/opt/keycloak/conf/cn-sec:ro" \
+  -v "$secvol:/run/cn-sec:ro" \
   -v "$work/captcha-fixture.jar:/opt/keycloak/providers/captcha-fixture.jar:ro" \
   "$image" start --db=postgres --import-realm
 if [[ "$(docker exec "$keycloak" printenv LIQUIBASE_ANALYTICS_ENABLED)" != false ]]; then
@@ -310,13 +310,37 @@ done
 [[ -n "$quarantine_dlv" ]]
 node "$runner/browser.mjs" --replay-delivery "$quarantine_dlv" | tee -a "$artifacts/browser.log"
 
-# Verify RR-002 (early password-history flush with stale ENABLED snapshot) & RR-020 (concurrent Admin PUT + DELETE, deadlocks=0) live on PostgreSQL 17.
+# Verify RR-002 (passwordHistory(2) real pruning early flush + same-backend PG GUC reuse across >4 pool commits & rollback)
+# and RR-020 (3-way concurrent Admin PUT + logout + DELETE with deadlocks=0) live on PostgreSQL 17.
 stale_sub=$(node "$runner/browser.mjs" --setup-stale-pwdhist | tail -n 1)
 [[ -n "$stale_sub" ]]
-docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
+hist_before=$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
+SELECT id FROM credential WHERE user_id = :'sid' AND type = 'password-history' ORDER BY created_date ASC LIMIT 1;
+SQL
+)
+[[ -n "$hist_before" ]]
+# Run 5 consecutive stale-snapshot + passwordHistory(2) early-flush cycles (> KC_DB_POOL_MAX_SIZE=4) on the SAME subject
+# to guarantee physical PostgreSQL backend reuse across commits, including 1 rolled-back flip before cycle 5!
+for cycle in 1 2 3 4 5; do
+  docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
 UPDATE user_entity SET enabled = false WHERE id = :'sid';
 SQL
-node "$runner/browser.mjs" --verify-rr002-rr020 "$stale_sub" | tee -a "$artifacts/browser.log"
+  if [[ "$cycle" == 5 ]]; then
+    # Also inject a rolled-back flip on the same subject right before cycle 5 to prove rollback GUC reset safety
+    docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
+ALTER TABLE cn_security_event_outbox ADD CONSTRAINT e2e_reject_stale_rb CHECK (subject <> :'sid') NOT VALID;
+SQL
+    node "$runner/browser.mjs" --verify-stale-rollback "$stale_sub" | tee -a "$artifacts/browser.log"
+    docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -c "ALTER TABLE cn_security_event_outbox DROP CONSTRAINT e2e_reject_stale_rb"
+  fi
+  node "$runner/browser.mjs" --verify-stale-cycle "$stale_sub" "$cycle" | tee -a "$artifacts/browser.log"
+done
+hist_after=$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
+SELECT count(*) || ',' || min(id) FROM credential WHERE user_id = :'sid' AND type = 'password-history';
+SQL
+)
+[[ "${hist_after%%,*}" == "1" && "${hist_after#*,}" != "$hist_before" ]]
+node "$runner/browser.mjs" --verify-rr020-3way | tee -a "$artifacts/browser.log"
 
 # Verify transactional rollback on outbox failure emits zero state/outbox/delivery rows and keeps user enabled.
 docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
@@ -336,8 +360,8 @@ docker exec "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -c "ALTER 
 # Verify RR-001 live: cold-start invalid KC_CN_SECURITY_EVENT_TARGETS_FILE aborts Admin user disable cleanly (pure app exception, no DB constraint).
 docker stop "$keycloak" >/dev/null
 docker rm -v "$keycloak" >/dev/null
-start_server -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/opt/keycloak/conf/cn-sec/targets-bad.json \
-  -v "$secvol_bad:/opt/keycloak/conf/cn-sec:ro" \
+start_server -e KC_CN_SECURITY_EVENT_TARGETS_FILE=/run/cn-sec/targets-bad.json \
+  -v "$secvol_bad:/run/cn-sec:ro" \
   "$image" start --optimized
 node "$runner/browser.mjs" --verify-broken-config-abort | tee -a "$artifacts/browser.log"
 badcfg_state=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "

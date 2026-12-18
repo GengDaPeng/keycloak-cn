@@ -94,16 +94,16 @@ final class SecurityEventConfig {
 
     record FileStamp(Object fileKey, Instant mtime, long size, Set<PosixFilePermission> permissions, UserPrincipal owner) {}
 
+    record ProtectedFileContent(FileStamp stamp, String sha256, String content) {}
+
+    private record Cached(Path path, Object fileKey, String sha256, Snapshot snapshot) {}
+
     private record PinnedParent(SecureDirectoryStream<Path> dir, UserPrincipal owner) implements AutoCloseable {
         @Override
         public void close() throws IOException {
             dir.close();
         }
     }
-
-    record ProtectedFileContent(FileStamp stamp, String content) {}
-
-    private record Cached(Path path, FileStamp stamp, Snapshot snapshot) {}
 
     private final Function<String, String> env;
     private volatile Cached cached;
@@ -148,13 +148,17 @@ final class SecurityEventConfig {
         Path path = Path.of(file.strip());
         Cached current = cached;
         try {
-            FileStamp liveStamp = inspectProtectedStamp(path, MAX_CONFIG_BYTES);
-            if (current != null && current.path().equals(path) && current.stamp().equals(liveStamp)) {
+            // Always validate and read bytes through the pinned SecureDirectoryStream; key parsed cache by
+            // content SHA-256 (plus path & fileKey) so same-size/same-mtime in-place rewrites never serve stale cache (RR-022).
+            ProtectedFileContent loaded = readProtectedFileAtomically(path, MAX_CONFIG_BYTES);
+            if (current != null
+                    && current.path().equals(path)
+                    && Objects.equals(current.fileKey(), loaded.stamp().fileKey())
+                    && current.sha256().equals(loaded.sha256())) {
                 return current.snapshot();
             }
-            ProtectedFileContent loaded = readProtectedFileAtomically(path, MAX_CONFIG_BYTES);
             Snapshot parsed = parse(loaded.content(), allowInsecureHttp());
-            cached = new Cached(path, loaded.stamp(), parsed);
+            cached = new Cached(path, loaded.stamp().fileKey(), loaded.sha256(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             // Fail closed on read/mode/parse failure even after warm-up so withdrawn or broken manifests
@@ -194,18 +198,11 @@ final class SecurityEventConfig {
                     // Re-verify via the same pinned dirfd WHILE ch is still open so kernel pins the inode.
                     FileStamp post = inspectInSecureDir(pinned.dir(), fileName, pinned.owner(), maxBytes);
                     if (pre.equals(post) && bytes.length == post.size()) {
-                        return new ProtectedFileContent(post, new String(bytes, StandardCharsets.UTF_8));
+                        return new ProtectedFileContent(post, Crypto.sha256(bytes), new String(bytes, StandardCharsets.UTF_8));
                     }
                 }
             }
             throw new IOException("Protected configuration file changed concurrently during verification");
-        }
-    }
-
-    static FileStamp inspectProtectedStamp(Path path, long maxBytes) throws IOException {
-        Path absPath = validateProtectedAbsolutePath(path);
-        try (PinnedParent pinned = openSecureParentDir(absPath)) {
-            return inspectInSecureDir(pinned.dir(), absPath.getFileName(), pinned.owner(), maxBytes);
         }
     }
 
@@ -290,12 +287,9 @@ final class SecurityEventConfig {
         if (!groupWrite && !othersWrite) {
             return;
         }
-        // Official Keycloak/OpenShift images ship /opt/keycloak/conf as 0775 keycloak:root (group=root only).
-        if (groupWrite && !othersWrite && "root".equals(attrs.group().getName())) {
-            return;
-        }
-        // Allow root-owned sticky-bit directories (e.g. /tmp 1777) where the kernel forbids
-        // non-owners from renaming or unlinking entries owned by another user.
+        // Strictly reject ALL group-writable and world-writable ancestors (no g+w exception that could
+        // mask Linux POSIX ACL entries — D-1313 / RR-011). Only allow root-owned sticky-bit directories
+        // (e.g. /tmp 1777 in tests) where the kernel forbids non-owners from renaming/unlinking entries.
         if (!"root".equals(attrs.owner().getName()) || !isSameInodeStickyDir(dirPath, attrs.fileKey())) {
             throw new IllegalArgumentException("Protected configuration ancestor directory must not be group/world writable");
         }

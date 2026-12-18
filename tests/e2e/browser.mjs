@@ -2473,78 +2473,109 @@ async function verifyStalePwdHistSetup() {
     username, enabled: true, emailVerified: true, firstName: "Stale", lastName: "PwdHist", email: username + "@example.test",
   }, 201);
   const sub = new URL(created.headers.get("location")).pathname.split("/").pop();
-  await adminWrite("PUT", "", { passwordPolicy: "passwordHistory(1)" }, 204);
-  await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "InitPass#1!", temporary: false }, 204);
-  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: false }, 204);
-  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: true }, 204);
+  // passwordHistory(2) stores 1 password-history row after 2 password sets, so every subsequent password
+  // update REALLY invokes JpaUserCredentialStore.removeCredentialEntity() -> em.flush() before AdminEvent!
+  await adminWrite("PUT", "", { passwordPolicy: "passwordHistory(2)" }, 204);
+  await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "InitPass#1!", temporary: false }, 204); // v1, rev1
+  await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "InitPass#2!", temporary: false }, 204); // v1, rev2 (creates 1 password-history row)
+  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: false }, 204); // v2, rev3
+  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: true }, 204); // v3, rev3
   await waitFor(
-    async () => (await securityEventsLog()).filter(e => e.claims.subject === sub && e.claims.eventType === "ACCOUNT_ENABLED" && e.status === 200),
+    async () => (await securityEventsLog()).filter(e => e.claims.subject === sub && e.claims.eventType === "ACCOUNT_ENABLED" && e.claims.stateVersion === "3" && e.status === 200),
     list => list.length === 2,
-    "sec-stale-pwdhist baseline ACCOUNT_ENABLED delivered",
+    "sec-stale-pwdhist baseline ACCOUNT_ENABLED v3 delivered",
   );
   console.log(sub);
 }
 
-async function verifyStalePwdHistAndConcurrentUpdateDelete(staleSub) {
-  try {
-    // Clear Keycloak user cache after direct PostgreSQL user_entity.enabled=false drift simulation
-    await adminWrite("POST", "/clear-user-cache", undefined, 204);
-    // RR-002: single Admin PUT with enabled=true AND password update that prunes passwordHistory(1) (early em.flush() before AdminEvent!)
-    await adminWrite("PUT", "/users/" + staleSub, {
+async function verifyStaleRollback(staleSub) {
+  await adminWrite("POST", "/clear-user-cache", undefined, 204);
+  const res = await adminRequest(adminUrl + "/users/" + staleSub, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
       firstName: "Stale", lastName: "PwdHist", email: "sec-stale-pwdhist@example.test", enabled: true,
-      credentials: [{ type: "password", value: "PrunedPass#2!", temporary: false }],
-    }, 204);
-    const reEnabled = await waitFor(
-      async () => (await securityEventsLog()).filter(
-        e => e.claims.subject === staleSub && e.claims.eventType === "ACCOUNT_ENABLED" && e.claims.stateVersion === "4" && e.status === 200),
-      list => list.length === 2,
-      "RR-002 early-flush password-history stale-snapshot ACCOUNT_ENABLED v4 delivered",
-    );
-    reEnabled.forEach(verifySecurityEventToken);
-    for (const e of reEnabled) {
-      assert.equal(e.claims.revocationVersion, "2");
-    }
+      credentials: [{ type: "password", value: "RolledBack#9!", temporary: false }],
+    }),
+  });
+  assert.ok(res.status >= 400, "Rolled-back early-flush flip must fail with 4xx/5xx, got " + res.status);
+  const after = await adminGet("/users/" + staleSub);
+  assert.equal(after.enabled, false, "Rolled-back early-flush flip must keep user disabled");
+}
 
-    // RR-020: concurrent Admin PUT disable + Admin DELETE across 4 fresh users on live PostgreSQL 17 (deadlocks must stay 0)
-    const raceSubs = [];
-    for (let i = 0; i < 4; i++) {
-      const uname = "sec-race-upd-del-" + i;
-      const res = await adminWrite("POST", "/users", {
-        username: uname, enabled: true, emailVerified: true, firstName: "Race", lastName: String(i), email: uname + "@example.test",
-      }, 201);
-      raceSubs.push({ id: new URL(res.headers.get("location")).pathname.split("/").pop(), uname });
-    }
-    for (const u of raceSubs) {
-      await Promise.all([
-        adminRequest(adminUrl + "/users/" + u.id, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ firstName: "Race", lastName: u.uname, email: u.uname + "@example.test", enabled: false }),
-        }),
-        adminRequest(adminUrl + "/users/" + u.id, { method: "DELETE" }),
-      ]);
-      // Ensure user is deleted even if a concurrent DELETE returned 404/409 after a race
-      const check = await adminRequest(adminUrl + "/users/" + u.id, { method: "GET" });
-      if (check.status === 200) {
-        await adminWrite("DELETE", "/users/" + u.id, undefined, 204);
-      }
-      await waitFor(
-        async () => (await securityEventsLog()).filter(e => e.claims.subject === u.id && e.claims.eventType === "ACCOUNT_DELETED" && e.status === 200),
-        list => list.length === 2,
-        "RR-020 concurrent update/delete user " + u.uname + " reached ACCOUNT_DELETED",
-      );
-    }
-    pass("RR-002 early-flush password-history stale-snapshot re-enable (v4) and RR-020 concurrent Admin PUT/DELETE race verified live on PostgreSQL 17");
-  } finally {
-    await adminWrite("PUT", "", { passwordPolicy: "" }, 204);
+async function verifyStaleCycle(staleSub, cycleNum) {
+  const cycle = Number(cycleNum);
+  const expectedStateVersion = String(3 + cycle);
+  await adminWrite("POST", "/clear-user-cache", undefined, 204);
+  // Single Admin PUT with enabled=true AND password update that prunes password-history row (early em.flush() before AdminEvent!)
+  await adminWrite("PUT", "/users/" + staleSub, {
+    firstName: "Stale", lastName: "PwdHist", email: "sec-stale-pwdhist@example.test", enabled: true,
+    credentials: [{ type: "password", value: "PrunedPass#" + (cycle + 2) + "!", temporary: false }],
+  }, 204);
+  const reEnabled = await waitFor(
+    async () => (await securityEventsLog()).filter(
+      e => e.claims.subject === staleSub && e.claims.eventType === "ACCOUNT_ENABLED" && e.claims.stateVersion === expectedStateVersion && e.status === 200),
+    list => list.length === 2,
+    "RR-002 passwordHistory(2) early-flush stale-snapshot ACCOUNT_ENABLED v" + expectedStateVersion + " delivered (cycle " + cycle + ")",
+  );
+  reEnabled.forEach(verifySecurityEventToken);
+  for (const e of reEnabled) {
+    assert.equal(e.claims.revocationVersion, "3");
   }
+  if (cycle === 5) {
+    await adminWrite("PUT", "", { passwordPolicy: "" }, 204);
+    pass("RR-002 passwordHistory(2) real pruning early-flush + same-backend PG JSONB GUC reuse across 5 commits & rollback verified live (v4..v8)");
+  }
+}
+
+async function verifyRr020ThreeWayRace() {
+  // RR-020: 3-way concurrent Admin PUT disable + Admin POST logout + Admin DELETE across 6 users on live PostgreSQL 17
+  const raceSubs = [];
+  for (let i = 0; i < 6; i++) {
+    const uname = "sec-race-3way-" + i;
+    const res = await adminWrite("POST", "/users", {
+      username: uname, enabled: true, emailVerified: true, firstName: "Race", lastName: String(i), email: uname + "@example.test",
+    }, 201);
+    raceSubs.push({ id: new URL(res.headers.get("location")).pathname.split("/").pop(), uname });
+  }
+  const allowedStatuses = new Set([204, 400, 404, 409]);
+  for (const u of raceSubs) {
+    const [putRes, logoutRes, delRes] = await Promise.all([
+      adminRequest(adminUrl + "/users/" + u.id, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ firstName: "Race", lastName: u.uname, email: u.uname + "@example.test", enabled: false }),
+      }),
+      adminRequest(adminUrl + "/users/" + u.id + "/logout", { method: "POST" }),
+      adminRequest(adminUrl + "/users/" + u.id, { method: "DELETE" }),
+    ]);
+    for (const [label, r] of [["PUT", putRes], ["POST /logout", logoutRes], ["DELETE", delRes]]) {
+      assert.ok(allowedStatuses.has(r.status),
+        "RR-020 3-way race " + label + " on " + u.uname + " returned unexpected HTTP " + r.status + " (must never deadlock/500)");
+    }
+    // Ensure user is deleted even if a concurrent DELETE raced with a competing write
+    const check = await adminRequest(adminUrl + "/users/" + u.id, { method: "GET" });
+    if (check.status === 200) {
+      await adminWrite("DELETE", "/users/" + u.id, undefined, 204);
+    } else {
+      assert.equal(check.status, 404);
+    }
+    await waitFor(
+      async () => (await securityEventsLog()).filter(e => e.claims.subject === u.id && e.claims.eventType === "ACCOUNT_DELETED" && e.status === 200),
+      list => list.length === 2,
+      "RR-020 3-way race user " + u.uname + " reached ACCOUNT_DELETED",
+    );
+  }
+  pass("RR-020 3-way concurrent Admin PUT + logout + DELETE race across 6 users verified live on PostgreSQL 17 with zero 500s/deadlocks");
 }
 
 try {
   if (process.argv[2] === "--production-captcha") await verifyProductionCaptcha();
   else if (process.argv[2] === "--replay-delivery") await verifyReplayDelivery(process.argv[3]);
   else if (process.argv[2] === "--setup-stale-pwdhist") await verifyStalePwdHistSetup();
-  else if (process.argv[2] === "--verify-rr002-rr020") await verifyStalePwdHistAndConcurrentUpdateDelete(process.argv[3]);
+  else if (process.argv[2] === "--verify-stale-rollback") await verifyStaleRollback(process.argv[3]);
+  else if (process.argv[2] === "--verify-stale-cycle") await verifyStaleCycle(process.argv[3], process.argv[4]);
+  else if (process.argv[2] === "--verify-rr020-3way") await verifyRr020ThreeWayRace();
   else if (process.argv[2] === "--verify-rollback") await verifyRollbackZeroEvent();
   else if (process.argv[2] === "--verify-broken-config-abort") await verifyBrokenConfigAbort();
   else await verifySandbox();

@@ -138,8 +138,12 @@ class SecurityEventSignerAndConfigTest {
                 Map.of(SecurityEventConfig.ENV_TARGETS_FILE, secDir.toString() + "/../sec/targets.json")::get);
         assertThrows(IllegalStateException.class, dotDotConfig::load);
 
+        // Non-sticky group-writable (0775) AND world-writable (0777) ancestor directories MUST BOTH be rejected (D-1313 / RR-011)
         Path openAncestor = Files.createDirectory(tempDir.resolve("open-ancestor"));
-        Files.setPosixFilePermissions(openAncestor, EnumSet.allOf(PosixFilePermission.class)); // 0777 non-sticky
+        Files.setPosixFilePermissions(openAncestor, EnumSet.of(
+                PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE,
+                PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE, PosixFilePermission.GROUP_EXECUTE,
+                PosixFilePermission.OTHERS_READ, PosixFilePermission.OTHERS_EXECUTE)); // 0775 non-sticky
         Path nestedSec = Files.createDirectory(openAncestor.resolve("sec"));
         Files.setPosixFilePermissions(nestedSec, MODE_0700);
         Path nestedTargets = nestedSec.resolve("targets.json");
@@ -147,6 +151,8 @@ class SecurityEventSignerAndConfigTest {
         Files.setPosixFilePermissions(nestedTargets, MODE_0600);
         var openAncestorConfig = new SecurityEventConfig(
                 Map.of(SecurityEventConfig.ENV_TARGETS_FILE, nestedTargets.toString())::get);
+        assertThrows(IllegalStateException.class, openAncestorConfig::load);
+        Files.setPosixFilePermissions(openAncestor, EnumSet.allOf(PosixFilePermission.class)); // 0777 non-sticky
         assertThrows(IllegalStateException.class, openAncestorConfig::load);
         Files.setPosixFilePermissions(openAncestor, MODE_0700);
 
@@ -212,6 +218,19 @@ class SecurityEventSignerAndConfigTest {
         Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
         Files.setPosixFilePermissions(file, MODE_0600);
+
+        // RR-022: same-inode, exact-same-byte-length, restored-mtime in-place overwrite MUST invalidate parsed cache immediately!
+        FileTime beforeOverwriteMtime = Files.getLastModifiedTime(file);
+        Object beforeInode = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class).fileKey();
+        String sameLenReplacement = initial.replace("school-a.eduphic.cn", "school-z.eduphic.cn");
+        assertEquals(initial.getBytes(StandardCharsets.UTF_8).length,
+                sameLenReplacement.getBytes(StandardCharsets.UTF_8).length);
+        Files.writeString(file, sameLenReplacement, StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(file, beforeOverwriteMtime);
+        assertEquals(beforeInode, Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class).fileKey());
+        assertEquals("https://school-z.eduphic.cn/api/v1/auth/security-events",
+                config.load().forRealmIdentity("jwxt-local", null)
+                        .targetById("org_0123456789abcdef01234567").endpointUrl());
 
         // RR-009: after warm-up, chmod 0644 or deleting manifest MUST fail closed (never return stale cached snapshot!)
         Files.setPosixFilePermissions(file, MODE_0644);
@@ -383,6 +402,20 @@ class SecurityEventSignerAndConfigTest {
         assertEquals("kid-v2", t2.kid());
         verifyJws(t2.compactJws(), "EdDSA", kp2.getPublic());
         Files.setPosixFilePermissions(keyFile, MODE_0600);
+
+        // RR-022: same-inode, exact-same-byte-length, restored-mtime in-place key overwrite MUST invalidate signer cache!
+        KeyPair kp3 = generateKeyPair("EdDSA");
+        String v2Json = Files.readString(keyFile, StandardCharsets.UTF_8);
+        String v3Json = keyFileJson("kid-v3", "EdDSA", kp3);
+        assertEquals(v2Json.getBytes(StandardCharsets.UTF_8).length, v3Json.getBytes(StandardCharsets.UTF_8).length);
+        FileTime keyMtime = Files.getLastModifiedTime(keyFile);
+        Object keyInode = Files.readAttributes(keyFile, java.nio.file.attribute.BasicFileAttributes.class).fileKey();
+        Files.writeString(keyFile, v3Json, StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(keyFile, keyMtime);
+        assertEquals(keyInode, Files.readAttributes(keyFile, java.nio.file.attribute.BasicFileAttributes.class).fileKey());
+        var t3 = signer.sign(input, Instant.ofEpochSecond(1_797_000_020L));
+        assertEquals("kid-v3", t3.kid());
+        verifyJws(t3.compactJws(), "EdDSA", kp3.getPublic());
 
         // Algorithm mismatch must fail
         KeyPair rsa = generateKeyPair("RS256");

@@ -125,12 +125,18 @@
     <sql splitStatements="false"><![CDATA[
       CREATE OR REPLACE FUNCTION cn_sec_capture_user_enabled_change() RETURNS trigger AS $$
       DECLARE
-        guc_key text;
+        v_key text;
+        v_map jsonb;
       BEGIN
         IF OLD.enabled IS DISTINCT FROM NEW.enabled THEN
-          guc_key := 'cn_sec.prev_' || md5(NEW.realm_id || ':' || NEW.id);
-          IF current_setting(guc_key, true) IS NULL THEN
-            PERFORM set_config(guc_key, CASE WHEN OLD.enabled THEN 'true' ELSE 'false' END, true);
+          v_key := OLD.realm_id || ':' || OLD.id;
+          v_map := COALESCE(NULLIF(current_setting('cn_sec.prev_enabled_map', true), ''), '{}')::jsonb;
+          IF NOT (v_map ? v_key) THEN
+            PERFORM set_config(
+              'cn_sec.prev_enabled_map',
+              jsonb_set(v_map, ARRAY[v_key], to_jsonb(OLD.enabled), true)::text,
+              true
+            );
           END IF;
         END IF;
         RETURN NEW;

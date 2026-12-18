@@ -18,8 +18,12 @@ final class Crypto {
     }
 
     static String sha256(String value) {
+        return sha256(utf8(value));
+    }
+
+    static String sha256(byte[] value) {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(utf8(value)));
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }

@@ -937,7 +937,7 @@ class SecurityEventOutboxAndListenerTest {
     }
 
     @Test
-    void rr020StatusFlipLocksUserEntityBeforeAdvisoryLockAndSkipsDeletedRow() {
+    void rr020StatusFlipAndSessionsRevokedLockUserEntityBeforeAdvisoryLockAndSkipDeletedRow() {
         var lockOrder = new ArrayList<String>();
         var orderedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet, (e, rId, sub) -> {
             lockOrder.add("user_entity_for_update");
@@ -960,10 +960,17 @@ class SecurityEventOutboxAndListenerTest {
         assertNotNull(recorded);
         assertEquals("user_entity_for_update", lockOrder.getFirst());
 
-        // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, flip returns null cleanly
+        lockOrder.clear();
+        var revoked = orderedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-1", false);
+        assertNotNull(revoked);
+        assertEquals("user_entity_for_update", lockOrder.getFirst(),
+                "Admin logout / reset-password must lock user_entity BEFORE cn:sec-state advisory lock (RR-020)");
+
+        // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, both flip and sessionsRevoked return null cleanly
         var deletedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet,
                 (e, rId, sub) -> new SecurityEventStore.CommittedEnabledState(false, null));
         assertNull(deletedStore.recordAccountStatusFlip(session, realm, config.forRealm(realm), "user-gone", false));
+        assertNull(deletedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-gone", true));
     }
 
     @Test

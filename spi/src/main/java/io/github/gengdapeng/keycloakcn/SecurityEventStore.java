@@ -100,6 +100,15 @@ final class SecurityEventStore {
             SecurityEventConfig.RealmConfig config,
             String subject,
             boolean currentUserEnabled) {
+        EntityManager em = entityManager(session);
+        String realmId = realm.getId();
+        // Acquire user_entity row lock FIRST (before cn:sec-state advisory lock) because Admin logout
+        // dirties user_entity.not_before before firing AdminEvent; enforces one canonical lock order
+        // (user_entity -> cn:sec-state) across UPDATE, logout, reset-password, and DELETE (RR-020).
+        CommittedEnabledState preTx = committedEnabledReader.lockAndRead(em, realmId, subject);
+        if (!preTx.userExists()) {
+            return null;
+        }
         return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null, false);
     }
 
@@ -401,10 +410,12 @@ final class SecurityEventStore {
     static CommittedEnabledState lockAndReadPostgresCommittedEnabled(EntityManager em, String realmId, String subject) {
         if (!isPostgres(em)) return new CommittedEnabledState(true, null);
         // Lock user_entity FOR UPDATE with FlushModeType.COMMIT (before cn:sec-state lock) and consult the
-        // transaction-local pre-update trigger GUC (cn_sec.prev_<md5>) if an earlier flush (e.g. password
-        // history pruning) already updated user_entity.enabled in this transaction.
+        // single transaction-local JSONB trigger GUC (cn_sec.prev_enabled_map) if an earlier flush (e.g.
+        // password-history pruning) already updated user_entity.enabled in this transaction (RR-002 / D-1313).
         List<?> rows = em.createNativeQuery(
-                        "select enabled, current_setting('cn_sec.prev_' || md5(?2 || ':' || ?1), true) "
+                        "select enabled, "
+                                + "coalesce(nullif(current_setting('cn_sec.prev_enabled_map', true), ''), '{}')::jsonb "
+                                + "->> (?2 || ':' || ?1) "
                                 + "from user_entity where id = ?1 and realm_id = ?2 for update")
                 .setFlushMode(FlushModeType.COMMIT)
                 .setParameter(1, subject)
