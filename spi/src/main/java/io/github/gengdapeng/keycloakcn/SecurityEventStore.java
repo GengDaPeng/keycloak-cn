@@ -21,7 +21,8 @@ final class SecurityEventStore {
     enum ReplayOutcome {
         REPLAYED,
         NOT_FOUND,
-        ALREADY_DELIVERED
+        ALREADY_DELIVERED,
+        TARGET_NOT_CONFIGURED
     }
 
     enum AuthorizationRevokedStatus {
@@ -182,12 +183,19 @@ final class SecurityEventStore {
 
         switch (eventType) {
             case ACCOUNT_DISABLED -> {
+                // Suppress concurrent duplicate Admin PUTs that both read enabled=true before acquiring the subject lock.
+                if (currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
+                    return null;
+                }
                 nextStatus = SecurityEventModels.AccountStatus.DISABLED;
                 nextStateVersion = currentStateVersion + 1L;
                 nextRevocationVersion = currentRevocationVersion + 1L;
                 nextRevokedThrough = monotonicTimestamp(currentRevokedThrough, occurredAtSec);
             }
             case ACCOUNT_ENABLED -> {
+                if (currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
+                    return null;
+                }
                 nextStatus = SecurityEventModels.AccountStatus.ENABLED;
                 nextStateVersion = currentStateVersion + 1L;
                 // Preserve cumulative revocation boundary on re-enable (never resurrect old sessions).
@@ -291,20 +299,22 @@ final class SecurityEventStore {
         if (SecurityEventModels.DeliveryStatus.DELIVERED.name().equals(delivery.getStatus())) {
             return ReplayOutcome.ALREADY_DELIVERED;
         }
-        // Apply updated transport routing if ops fixed the target's endpointUrl / audienceOrigin in live config,
-        // without altering committed business claims (eventId, sourceRef, targetSchoolId, versions, timestamps).
-        if (config != null && config.isTargetsConfigured()) {
-            try {
-                var liveRealmCfg = config.load().forSourceOrRealm(outbox.getSourceRef(), realm.getName(), realmId);
-                var liveTarget = liveRealmCfg == null ? null : liveRealmCfg.targetById(delivery.getTargetId());
-                if (liveTarget != null) {
-                    delivery.setEndpointUrl(liveTarget.endpointUrl());
-                    delivery.setAudienceOrigin(liveTarget.audienceOrigin());
-                }
-            } catch (RuntimeException ignored) {
-                // Keep persisted routing if live config reload is currently unavailable.
-            }
+        // Strictly scope live target routing to THIS delivery's realm; refuse replay if config or target is absent.
+        if (config == null || !config.isTargetsConfigured()) {
+            return ReplayOutcome.TARGET_NOT_CONFIGURED;
         }
+        SecurityEventConfig.RealmConfig liveRealmCfg;
+        try {
+            liveRealmCfg = config.load().forRealmIdentity(realm.getName(), realmId);
+        } catch (RuntimeException e) {
+            return ReplayOutcome.TARGET_NOT_CONFIGURED;
+        }
+        var liveTarget = liveRealmCfg == null ? null : liveRealmCfg.targetById(delivery.getTargetId());
+        if (liveTarget == null) {
+            return ReplayOutcome.TARGET_NOT_CONFIGURED;
+        }
+        delivery.setEndpointUrl(liveTarget.endpointUrl());
+        delivery.setAudienceOrigin(liveTarget.audienceOrigin());
         long nowSec = clock.instant().getEpochSecond();
         delivery.setStatus(SecurityEventModels.DeliveryStatus.RETRYING.name());
         delivery.setAttemptCount(0);

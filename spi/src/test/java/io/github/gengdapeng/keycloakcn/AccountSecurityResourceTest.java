@@ -1121,6 +1121,8 @@ class AccountSecurityResourceTest {
                     body(() -> api.replaySecurityEventDelivery(deliveryId), 200));
             when(mockStore.replayDelivery(session, realm, mockCfg, deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.ALREADY_DELIVERED);
             assertEquals(Map.of("error", "already_delivered"), body(() -> api.replaySecurityEventDelivery(deliveryId), 409));
+            when(mockStore.replayDelivery(session, realm, mockCfg, deliveryId)).thenReturn(SecurityEventStore.ReplayOutcome.TARGET_NOT_CONFIGURED);
+            assertEquals(Map.of("error", "target_not_configured"), body(() -> api.replaySecurityEventDelivery(deliveryId), 409));
 
             // Authorization revoked requires configured realm and handles RECORDED, IDEMPOTENT_REPLAY, OPERATION_CONFLICT, ACCOUNT_DELETED, ACCOUNT_UNAVAILABLE
             when(mockCfg.forRealm(realm)).thenReturn(null);

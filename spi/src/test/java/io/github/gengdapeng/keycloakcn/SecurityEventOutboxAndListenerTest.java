@@ -375,40 +375,76 @@ class SecurityEventOutboxAndListenerTest {
     }
 
     @Test
-    void rr002ModelDriftFromPermanentLockoutDoesNotMisfireOnProfileEditAndAllowsRealReEnable() {
-        // Seed existing ENABLED snapshot (stateVersion=1, revocationVersion=1, revokedThrough=t0)
-        long t0 = clock.instant().getEpochSecond();
-        var existing = new SubjectSecurityStateEntity();
-        existing.setRealmId(REALM_ID);
-        existing.setSubject("user-1");
-        existing.setAccountStatus("ENABLED");
-        existing.setStateVersion(1L);
-        existing.setRevocationVersion(1L);
-        existing.setRevokedThroughSec(t0);
-        existing.setUpdatedAt(t0);
-        states.put(new SubjectSecurityStateId(REALM_ID, "user-1"), existing);
-
-        // Native DefaultBruteForceProtector permanently locks user (model enabled becomes false without Admin UPDATE)
+    void rr002ConcurrentAdminFlipDeduplicatesAndPermanentLockoutKeepsStateAligned() {
+        // 1. Two overlapping concurrent Admin PUTs both carrying previous_enabled=true -> updated_enabled=false
+        //    must serialize behind pg_advisory_xact_lock and produce ONLY ONE ACCOUNT_DISABLED (v1, rev1).
         when(humanUser.isEnabled()).thenReturn(false);
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
+                Map.of("previous_enabled", "true", "updated_enabled", "false")), false);
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
+                Map.of("previous_enabled", "true", "updated_enabled", "false")), false);
+        commitHooks();
+        assertEquals(1, outbox.size(), "Overlapping disable PUTs must emit only one ACCOUNT_DISABLED");
+        assertEquals(1L, latestOutbox().getStateVersion());
+        assertEquals(1L, latestOutbox().getRevocationVersion());
 
-        // Ordinary profile update (firstName edit, NO previous_enabled/updated_enabled) MUST emit ZERO events!
+        // 2. Two overlapping concurrent Admin PUTs both carrying previous_enabled=false -> updated_enabled=true
+        //    must emit ONLY ONE ACCOUNT_ENABLED (v2, rev1).
+        clock.advance(10);
+        when(humanUser.isEnabled()).thenReturn(true);
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
+                Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
+                Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
+        commitHooks();
+        assertEquals(2, outbox.size(), "Overlapping enable PUTs must emit only one ACCOUNT_ENABLED");
+        assertEquals(2L, latestOutbox().getStateVersion());
+        assertEquals(1L, latestOutbox().getRevocationVersion());
+
+        // 3. Temporary brute-force lockout does NOT flip enabled and MUST emit ZERO events.
+        Event tempLock = new Event();
+        tempLock.setType(EventType.USER_DISABLED_BY_TEMPORARY_LOCKOUT);
+        tempLock.setRealmId(REALM_ID);
+        tempLock.setUserId("user-1");
+        listener.onEvent(tempLock);
+        assertEquals(2, outbox.size(), "Temporary lockout must emit zero security events");
+
+        // 4. Native permanent brute-force lockout (calls user.setEnabled(false)) IS captured as ACCOUNT_DISABLED
+        //    so central state never drifts from Keycloak's enabled flag.
+        clock.advance(20);
+        long tLock = clock.instant().getEpochSecond();
+        when(humanUser.isEnabled()).thenReturn(false);
+        Event permLock = new Event();
+        permLock.setType(EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT);
+        permLock.setRealmId(REALM_ID);
+        permLock.setUserId("user-1");
+        listener.onEvent(permLock);
+        commitHooks();
+        assertEquals(3, outbox.size());
+        var lockedEv = latestOutbox();
+        assertEquals("ACCOUNT_DISABLED", lockedEv.getEventType());
+        assertEquals("DISABLED", lockedEv.getAccountStatus());
+        assertEquals(3L, lockedEv.getStateVersion());
+        assertEquals(2L, lockedEv.getRevocationVersion());
+        assertEquals(tLock, lockedEv.getRevokedThroughSec());
+
+        // 5. Ordinary profile edit while locked emits ZERO events.
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1", null), false);
-        assertTrue(outbox.isEmpty(), "Profile edit on drifted disabled model must not emit ACCOUNT_DISABLED");
+        assertEquals(3, outbox.size());
 
-        // Admin then performs a real re-enable (previous_enabled=false -> updated_enabled=true):
-        // MUST emit ACCOUNT_ENABLED even though snapshot was still ENABLED!
+        // 6. Admin re-enables user -> transitions DISABLED -> ENABLED cleanly and preserves revocation boundary.
         clock.advance(10);
         when(humanUser.isEnabled()).thenReturn(true);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.UPDATE, "users/user-1",
                 Map.of("previous_enabled", "false", "updated_enabled", "true")), false);
         commitHooks();
-        assertEquals(1, outbox.size());
+        assertEquals(4, outbox.size());
         var reEnabled = latestOutbox();
         assertEquals("ACCOUNT_ENABLED", reEnabled.getEventType());
         assertEquals("ENABLED", reEnabled.getAccountStatus());
-        assertEquals(2L, reEnabled.getStateVersion());
-        assertEquals(1L, reEnabled.getRevocationVersion());
-        assertEquals(t0, reEnabled.getRevokedThroughSec());
+        assertEquals(4L, reEnabled.getStateVersion());
+        assertEquals(2L, reEnabled.getRevocationVersion());
+        assertEquals(tLock, reEnabled.getRevokedThroughSec());
     }
 
     @Test
@@ -530,6 +566,24 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals("INVALID_RECEIVER_RESPONSE", schoolDlv.getLastErrorCode());
         assertEquals(3, schoolDlv.getAttemptCount());
 
+        // RR-007: Trailing garbage, second JSON object, or duplicate keys on 200 OK MUST be rejected strictly!
+        var validReceipt = "{\"data\":{\"eventId\":\"" + ev.getEventId() + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_ok\"}}";
+        assertNull(SecurityEventDispatcher.parseStrictObject(validReceipt + " trailing-junk"));
+        assertNull(SecurityEventDispatcher.parseStrictObject(validReceipt + "{\"extra\":1}"));
+        assertNull(SecurityEventDispatcher.parseStrictObject(
+                "{\"data\":{\"eventId\":\"" + ev.getEventId()
+                        + "\",\"processingStatus\":\"REJECTED\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_dup\"}}"));
+        var trailingOutcome = dispatcher.classifyResponse(
+                new SecurityEventDispatcher.ClaimedDelivery(
+                        schoolDlv.getDeliveryId(), ev.getEventId(), REALM_ID, "kc-central-main",
+                        ev.getIssuer(), "user-1", SCHOOL_A, schoolDlv.getEndpointUrl(), schoolDlv.getAudienceOrigin(),
+                        SecurityEventModels.EventType.ACCOUNT_DISABLED, ev.getOccurredAtSec(),
+                        SecurityEventModels.AccountStatus.DISABLED, 1L, 1L, ev.getRevokedThroughSec(), 3, 9999999999L, "tok"),
+                4, clock.instant().getEpochSecond(),
+                new SecurityEventDispatcher.HttpResult(200, validReceipt + " trailing"));
+        assertEquals(SecurityEventModels.DeliveryStatus.RETRYING, trailingOutcome.nextStatus());
+        assertEquals("INVALID_RECEIVER_RESPONSE", trailingOutcome.lastErrorCode());
+
         // Drive attempts 4..9 (RETRYING) and attempt 10 (DEGRADED_RETRYING with EXACT 900s fixed interval!)
         targetBehavior.put(SCHOOL_A, new SecurityEventDispatcher.HttpResult(503, "{\"code\":\"SYSTEM.DEPENDENCY_UNAVAILABLE\"}"));
         var distortedJitterDispatcher = new SecurityEventDispatcher(config, signer, fakeTransport, clock, base -> base + 123);
@@ -633,6 +687,177 @@ class SecurityEventOutboxAndListenerTest {
     }
 
     @Test
+    void rr004StaleDeliveredFromOldRouteAfterRouteChangeAndReplayIsRejected() throws Exception {
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/logout", null), false);
+        commitHooks();
+        var ev = latestOutbox();
+        var schoolDlv = deliveries.values().stream().filter(d -> SCHOOL_A.equals(d.getTargetId())).findFirst().orElseThrow();
+        deliveries.values().stream().filter(d -> "PLATFORM".equals(d.getTargetId())).findFirst().orElseThrow().setStatus("DELIVERED");
+
+        var dispatcher = new SecurityEventDispatcher(config, signer,
+                (url, bearer) -> new SecurityEventDispatcher.HttpResult(503, "{}"), clock, base -> base);
+
+        // Claim 1 goes to the OLD (misconfigured) route
+        var claim1 = dispatcher.claimBatchInSession(session, 1).getFirst();
+        assertEquals("https://school-a.eduphic.cn/api/v1/auth/security-events", claim1.endpointUrl());
+
+        // Ops updates SCHOOL_A endpointUrl to the CORRECT route and replays the delivery
+        SecurityEventSignerAndConfigTest.writeProtectedFile(targetsFile, """
+                {
+                  "version": 1,
+                  "realms": [
+                    {
+                      "realm": "jwxt-local",
+                      "sourceRef": "kc-central-main",
+                      "issuer": "https://idp.eduphic.cn/realms/jwxt-local",
+                      "targets": [
+                        {
+                          "targetId": "PLATFORM",
+                          "endpointUrl": "https://platform.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://platform.eduphic.cn"
+                        },
+                        {
+                          "targetId": "org_0123456789abcdef01234567",
+                          "endpointUrl": "https://school-a-correct.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://school-a-correct.eduphic.cn"
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """);
+        Files.setLastModifiedTime(targetsFile, FileTime.from(Instant.now().plusSeconds(15)));
+        assertEquals(SecurityEventStore.ReplayOutcome.REPLAYED, store.replayDelivery(session, realm, config, schoolDlv.getDeliveryId()));
+
+        // Claim 2 acquires the delivery on the NEW route
+        var claim2 = dispatcher.claimBatchInSession(session, 1).getFirst();
+        assertEquals("https://school-a-correct.eduphic.cn/api/v1/auth/security-events", claim2.endpointUrl());
+
+        // Stale Claim 1 finishes with 200 APPLIED from the OLD route -> MUST be ignored (NOT mark DELIVERED)!
+        var staleOkFromOldRoute = dispatcher.classifyResponse(claim1, 1, clock.instant().getEpochSecond(),
+                new SecurityEventDispatcher.HttpResult(200,
+                        "{\"code\":\"OK\",\"data\":{\"eventId\":\"" + ev.getEventId() + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_wrong_old_route\"}}"));
+        dispatcher.persistOutcomeInSession(session, claim1, staleOkFromOldRoute);
+        assertEquals("RETRYING", schoolDlv.getStatus(), "Stale 200 from old route after route-change replay must NOT mark DELIVERED");
+        assertNull(schoolDlv.getReceiverAuditRef());
+        assertEquals(claim2.leaseToken(), schoolDlv.getLeaseToken());
+
+        // Claim 2 finishes with 200 APPLIED from the NEW route -> marks DELIVERED!
+        var okFromNewRoute = dispatcher.classifyResponse(claim2, 1, clock.instant().getEpochSecond(),
+                new SecurityEventDispatcher.HttpResult(200,
+                        "{\"code\":\"OK\",\"data\":{\"eventId\":\"" + ev.getEventId() + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_correct_new_route\"}}"));
+        dispatcher.persistOutcomeInSession(session, claim2, okFromNewRoute);
+        assertEquals("DELIVERED", schoolDlv.getStatus());
+        assertEquals("aud_correct_new_route", schoolDlv.getReceiverAuditRef());
+    }
+
+    @Test
+    void rr009CrossRealmSourceRefReuseNeverRedirectsAndRemovedTargetQuarantinesCleanly() throws Exception {
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/logout", null), false);
+        commitHooks();
+        var ev = latestOutbox();
+        var platformDlv = deliveries.values().stream().filter(d -> "PLATFORM".equals(d.getTargetId())).findFirst().orElseThrow();
+        var schoolDlv = deliveries.values().stream().filter(d -> SCHOOL_A.equals(d.getTargetId())).findFirst().orElseThrow();
+
+        // Update live config:
+        // 1) Realm A ("jwxt-local") rotates sourceRef to "kc-central-v2" AND removes SCHOOL_A target.
+        // 2) Realm B ("other-realm") reuses Realm A's old sourceRef "kc-central-main" with a different SCHOOL_A endpoint!
+        SecurityEventSignerAndConfigTest.writeProtectedFile(targetsFile, """
+                {
+                  "version": 1,
+                  "realms": [
+                    {
+                      "realm": "jwxt-local",
+                      "sourceRef": "kc-central-v2",
+                      "issuer": "https://idp-v2.eduphic.cn/realms/jwxt-local",
+                      "targets": [
+                        {
+                          "targetId": "PLATFORM",
+                          "endpointUrl": "https://platform.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://platform.eduphic.cn"
+                        }
+                      ]
+                    },
+                    {
+                      "realm": "other-realm",
+                      "sourceRef": "kc-central-main",
+                      "issuer": "https://idp-other.eduphic.cn/realms/other-realm",
+                      "targets": [
+                        {
+                          "targetId": "PLATFORM",
+                          "endpointUrl": "https://other-platform.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://other-platform.eduphic.cn"
+                        },
+                        {
+                          "targetId": "org_0123456789abcdef01234567",
+                          "endpointUrl": "https://evil-other-realm.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://evil-other-realm.eduphic.cn"
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """);
+        Files.setLastModifiedTime(targetsFile, FileTime.from(Instant.now().plusSeconds(20)));
+
+        var sentUrls = new ArrayList<String>();
+        var dispatcher = new SecurityEventDispatcher(config, signer, (url, bearer) -> {
+            sentUrls.add(url);
+            return new SecurityEventDispatcher.HttpResult(200,
+                    "{\"code\":\"OK\",\"data\":{\"eventId\":\"" + ev.getEventId() + "\",\"processingStatus\":\"APPLIED\",\"auditRef\":\"aud_plat_ok\"}}");
+        }, clock, base -> base);
+
+        runAllReadySingleClaims(dispatcher);
+
+        // Realm A's PLATFORM delivery goes ONLY to Realm A's platform endpoint (never other-realm)!
+        assertEquals(List.of("https://platform.eduphic.cn/api/v1/auth/security-events"), sentUrls);
+        assertEquals("DELIVERED", platformDlv.getStatus());
+
+        // Realm A's removed SCHOOL_A delivery MUST NOT be routed to other-realm nor sent to stale URL:
+        // it must fail closed into QUARANTINED / TARGET_REMOVED!
+        assertEquals("QUARANTINED", schoolDlv.getStatus());
+        assertEquals("TARGET_REMOVED", schoolDlv.getLastErrorCode());
+        assertNull(schoolDlv.getNextAttemptAt());
+        assertEquals(0, schoolDlv.getAttemptCount());
+
+        // Manual replay while target is still removed MUST return TARGET_NOT_CONFIGURED
+        assertEquals(SecurityEventStore.ReplayOutcome.TARGET_NOT_CONFIGURED,
+                store.replayDelivery(session, realm, config, schoolDlv.getDeliveryId()));
+
+        // Re-adding SCHOOL_A to Realm A lets replay succeed and deliver to the restored endpoint
+        SecurityEventSignerAndConfigTest.writeProtectedFile(targetsFile, """
+                {
+                  "version": 1,
+                  "realms": [
+                    {
+                      "realm": "jwxt-local",
+                      "sourceRef": "kc-central-v2",
+                      "issuer": "https://idp-v2.eduphic.cn/realms/jwxt-local",
+                      "targets": [
+                        {
+                          "targetId": "PLATFORM",
+                          "endpointUrl": "https://platform.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://platform.eduphic.cn"
+                        },
+                        {
+                          "targetId": "org_0123456789abcdef01234567",
+                          "endpointUrl": "https://school-a-restored.eduphic.cn/api/v1/auth/security-events",
+                          "audienceOrigin": "https://school-a-restored.eduphic.cn"
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """);
+        Files.setLastModifiedTime(targetsFile, FileTime.from(Instant.now().plusSeconds(25)));
+        assertEquals(SecurityEventStore.ReplayOutcome.REPLAYED,
+                store.replayDelivery(session, realm, config, schoolDlv.getDeliveryId()));
+        runAllReadySingleClaims(dispatcher);
+        assertEquals("DELIVERED", schoolDlv.getStatus());
+        assertEquals("https://school-a-restored.eduphic.cn/api/v1/auth/security-events", sentUrls.getLast());
+    }
+
+    @Test
     void rr003SingleItemClaimPreventsLeaseExpiryAcrossSlowBatch() {
         // Seed 3 events (6 deliveries total)
         for (int i = 0; i < 3; i++) {
@@ -720,6 +945,33 @@ class SecurityEventOutboxAndListenerTest {
                 out.write(payload);
             } catch (IOException ignored) {}
         });
+        server.createContext("/huge-401", ex -> {
+            byte[] payload = ("<html>" + "x".repeat(8192) + "</html>").getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html");
+            ex.sendResponseHeaders(401, payload.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(payload);
+            } catch (IOException ignored) {}
+        });
+        server.createContext("/huge-409", ex -> {
+            byte[] payload = ("{\"error\":\"" + "x".repeat(8192) + "\"}").getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(409, payload.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(payload);
+            } catch (IOException ignored) {}
+        });
+        server.createContext("/slow-409", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(409, 0);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write("{\"code\":\"CONFLICT\"".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(2_000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {}
+        });
         server.start();
         try {
             int port = server.getAddress().getPort();
@@ -734,6 +986,28 @@ class SecurityEventOutboxAndListenerTest {
 
             assertThrows(SecurityEventDispatcher.ResponseTooLargeException.class,
                     () -> transport.post("http://127.0.0.1:" + port + "/huge-body", "h.p.s"));
+
+            // RR-017: Oversized or stalled 401/409 error pages must preserve HTTP status for AUTH_BLOCKED / QUARANTINED!
+            var huge401 = transport.post("http://127.0.0.1:" + port + "/huge-401", "h.p.s");
+            assertEquals(401, huge401.statusCode());
+            var huge409 = transport.post("http://127.0.0.1:" + port + "/huge-409", "h.p.s");
+            assertEquals(409, huge409.statusCode());
+            var slow409 = transport.post("http://127.0.0.1:" + port + "/slow-409", "h.p.s");
+            assertEquals(409, slow409.statusCode());
+
+            var dispatcher = new SecurityEventDispatcher(config, signer, transport, clock, base -> base);
+            var dummyClaim = new SecurityEventDispatcher.ClaimedDelivery(
+                    "dlv_0123456789abcdef01234567", "evt_0123456789abcdef01234567", REALM_ID,
+                    "kc-central-main", "https://idp.eduphic.cn/realms/jwxt-local", "user-1", SCHOOL_A,
+                    "http://127.0.0.1:" + port + "/huge-401", "https://school-a.eduphic.cn",
+                    SecurityEventModels.EventType.SESSIONS_REVOKED, clock.instant().getEpochSecond(),
+                    SecurityEventModels.AccountStatus.ENABLED, 1L, 1L, clock.instant().getEpochSecond(), 0, 9999999999L, "tok");
+            assertEquals(SecurityEventModels.DeliveryStatus.AUTH_BLOCKED,
+                    dispatcher.classifyResponse(dummyClaim, 1, clock.instant().getEpochSecond(), huge401).nextStatus());
+            assertEquals(SecurityEventModels.DeliveryStatus.QUARANTINED,
+                    dispatcher.classifyResponse(dummyClaim, 1, clock.instant().getEpochSecond(), huge409).nextStatus());
+            assertEquals(SecurityEventModels.DeliveryStatus.QUARANTINED,
+                    dispatcher.classifyResponse(dummyClaim, 1, clock.instant().getEpochSecond(), slow409).nextStatus());
         } finally {
             server.stop(0);
             serverPool.shutdownNow();

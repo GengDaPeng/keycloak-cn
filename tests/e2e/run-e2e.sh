@@ -259,14 +259,35 @@ ALTER TABLE user_attribute ADD CONSTRAINT e2e_reject_revision CHECK (user_id <> 
 SQL
 E2E_SCREENSHOT_DIR="$artifacts/screenshots" node "$runner/browser.mjs" | tee "$artifacts/browser.log"
 
-# Verify real wall-clock >300s offline delivery reached DELIVERED in PostgreSQL with receiver_audit_ref (zero DB tampering).
-offline_delivered=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
-  SELECT count(*) FROM cn_security_event_delivery d
-  JOIN cn_security_event_outbox o ON o.event_id = d.event_id
-  JOIN user_entity u ON u.id = o.subject
-  WHERE u.username = 'sec-outbox-offline' AND d.target_id = 'org_000000000000000000000001'
-    AND d.status = 'DELIVERED' AND d.receiver_audit_ref IS NOT NULL
+# Verify real wall-clock >300s offline delivery reached DELIVERED in PostgreSQL with exact mock auditRef (zero DB tampering; RR-018 bounded wait).
+offline_subject=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
+  SELECT id FROM user_entity WHERE username = 'sec-outbox-offline' AND realm_id = (SELECT id FROM realm WHERE name = 'cn-example')
 ")
+[[ -n "$offline_subject" ]]
+offline_expected=$(curl -fsS --max-time 5 -H "X-E2E-Fixture: $E2E_FIXTURE" "$E2E_ORIGIN/mock/security-events-log" | python3 -c '
+import json, sys
+subject = sys.argv[1]
+entries = json.load(sys.stdin)
+matches = [e for e in entries if e.get("target") == "school-a" and e.get("status") == 200 and e.get("claims", {}).get("subject") == subject]
+assert len(matches) == 1, f"expected 1 200 school-a delivery for {subject}, got {len(matches)}"
+ev_id = matches[0]["claims"]["eventId"]
+audit_ref = matches[0]["auditRef"]
+assert ev_id and audit_ref
+print(f"{ev_id}|{audit_ref}")
+' "$offline_subject")
+offline_event_id="${offline_expected%%|*}"
+offline_audit_ref="${offline_expected#*|}"
+offline_delivered=0
+for ((i = 0; i < 15; i++)); do
+  offline_delivered=$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v eid="$offline_event_id" -v aref="$offline_audit_ref" <<'SQL'
+SELECT count(*) FROM cn_security_event_delivery
+WHERE event_id = :'eid' AND target_id = 'org_000000000000000000000001'
+  AND status = 'DELIVERED' AND receiver_audit_ref = :'aref';
+SQL
+  )
+  [[ "$offline_delivered" == 1 ]] && break
+  sleep 1
+done
 [[ "$offline_delivered" == 1 ]]
 
 # Verify QUARANTINED delivery inspection & manual replay on sec-outbox-quarantine (QUARANTINED never auto-retries).

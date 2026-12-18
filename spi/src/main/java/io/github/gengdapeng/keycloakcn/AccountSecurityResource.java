@@ -1031,6 +1031,7 @@ public final class AccountSecurityResource implements RealmResourceProvider {
         return switch (outcome) {
             case NOT_FOUND -> failure(404, "not_found");
             case ALREADY_DELIVERED -> failure(409, "already_delivered");
+            case TARGET_NOT_CONFIGURED -> failure(409, "target_not_configured");
             case REPLAYED -> response(200, Map.of("status", "REPLAY_SCHEDULED", "deliveryId", validId));
         };
     }

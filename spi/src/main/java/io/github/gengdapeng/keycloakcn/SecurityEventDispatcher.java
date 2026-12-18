@@ -1,13 +1,18 @@
 package io.github.gengdapeng.keycloakcn;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -16,6 +21,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -25,6 +31,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
 import org.hibernate.dialect.PostgreSQLDialect;
@@ -34,7 +41,6 @@ import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 import org.keycloak.models.utils.KeycloakModelUtils;
-import org.keycloak.util.JsonSerialization;
 
 /**
  * Lock-free-HTTP outbox delivery worker with single-item PostgreSQL {@code FOR UPDATE SKIP LOCKED} claiming,
@@ -54,6 +60,11 @@ final class SecurityEventDispatcher {
     static final int DEFAULT_TOTAL_TIMEOUT_MS = 10_000;
     static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
+    private static final ObjectMapper STRICT_JSON_MAPPER = new ObjectMapper()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+
     private static final Logger LOG = Logger.getLogger(SecurityEventDispatcher.class);
 
     interface Transport {
@@ -63,14 +74,28 @@ final class SecurityEventDispatcher {
     record HttpResult(int statusCode, String body) {}
 
     static final class ResponseTooLargeException extends IOException {
-        ResponseTooLargeException() {
+        private final Integer httpStatus;
+
+        ResponseTooLargeException(Integer httpStatus) {
             super("Security event receiver response body exceeds limit");
+            this.httpStatus = httpStatus;
+        }
+
+        Integer httpStatus() {
+            return httpStatus;
         }
     }
 
     static final class TotalTimeoutException extends IOException {
-        TotalTimeoutException() {
+        private final Integer httpStatus;
+
+        TotalTimeoutException(Integer httpStatus) {
             super("Security event receiver request exceeded total deadline");
+            this.httpStatus = httpStatus;
+        }
+
+        Integer httpStatus() {
+            return httpStatus;
         }
     }
 
@@ -134,7 +159,12 @@ final class SecurityEventDispatcher {
                     .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString("{}", StandardCharsets.UTF_8))
                     .build();
-            var pending = CLIENT.sendAsync(request, info -> new BoundedBodySubscriber(maxResponseBytes));
+            var receivedStatus = new AtomicInteger(-1);
+            var pending = CLIENT.sendAsync(request, info -> {
+                int code = info.statusCode();
+                receivedStatus.set(code);
+                return new BoundedBodySubscriber(maxResponseBytes, code);
+            });
             try {
                 HttpResponse<byte[]> response = pending.get(totalTimeoutMs, TimeUnit.MILLISECONDS);
                 byte[] raw = response.body() == null ? new byte[0] : response.body();
@@ -144,57 +174,97 @@ final class SecurityEventDispatcher {
                 throw e;
             } catch (TimeoutException e) {
                 pending.cancel(true);
-                throw new TotalTimeoutException();
+                int status = receivedStatus.get();
+                // Preserve known 401/403 (AUTH_BLOCKED) and 400/409 (QUARANTINED) status even if error body stalls.
+                if (isTerminalOrAuthClientStatus(status)) {
+                    return new HttpResult(status, "");
+                }
+                throw new TotalTimeoutException(status > 0 ? status : null);
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause();
+                int status = receivedStatus.get();
                 if (cause instanceof ResponseTooLargeException tooLarge) throw tooLarge;
-                if (cause instanceof IOException ioe) throw ioe;
+                if (cause instanceof HttpTimeoutException) {
+                    if (isTerminalOrAuthClientStatus(status)) {
+                        return new HttpResult(status, "");
+                    }
+                    throw new TotalTimeoutException(status > 0 ? status : null);
+                }
+                if (cause instanceof IOException ioe) {
+                    if (isTerminalOrAuthClientStatus(status)) {
+                        return new HttpResult(status, "");
+                    }
+                    throw ioe;
+                }
                 throw new IOException("Security event HTTP dispatch failed", cause);
             }
+        }
+
+        private static boolean isTerminalOrAuthClientStatus(int status) {
+            return status == 400 || status == 401 || status == 403 || status == 409;
         }
     }
 
     private static final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
-        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        private final CompletableFuture<byte[]> future = new CompletableFuture<>();
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private final int maxBytes;
+        private final int statusCode;
         private Flow.Subscription subscription;
-        private int remaining;
+        private boolean finished;
 
-        BoundedBodySubscriber(int maxBytes) {
-            this.remaining = maxBytes;
+        BoundedBodySubscriber(int maxBytes, int statusCode) {
+            this.maxBytes = maxBytes;
+            this.statusCode = statusCode;
         }
 
         @Override
         public CompletionStage<byte[]> getBody() {
-            return delegate.getBody();
+            return future;
         }
 
         @Override
         public void onSubscribe(Flow.Subscription subscription) {
             this.subscription = subscription;
-            delegate.onSubscribe(subscription);
+            subscription.request(Long.MAX_VALUE);
         }
 
         @Override
         public void onNext(List<ByteBuffer> items) {
-            for (ByteBuffer buffer : items) {
-                remaining -= buffer.remaining();
-                if (remaining < 0) {
+            if (finished) return;
+            for (ByteBuffer bb : items) {
+                int len = bb.remaining();
+                if (buffer.size() + len > maxBytes) {
+                    finished = true;
                     subscription.cancel();
-                    delegate.onError(new ResponseTooLargeException());
+                    if (statusCode == 200) {
+                        future.completeExceptionally(new ResponseTooLargeException(200));
+                    } else {
+                        // For non-200 responses (including 401/403/400/409), stop reading and preserve the HTTP status.
+                        future.complete(new byte[0]);
+                    }
                     return;
                 }
+                byte[] chunk = new byte[len];
+                bb.get(chunk);
+                buffer.write(chunk, 0, len);
             }
-            delegate.onNext(items);
         }
 
         @Override
         public void onError(Throwable throwable) {
-            delegate.onError(throwable);
+            if (!finished) {
+                finished = true;
+                future.completeExceptionally(throwable);
+            }
         }
 
         @Override
         public void onComplete() {
-            delegate.onComplete();
+            if (!finished) {
+                finished = true;
+                future.complete(buffer.toByteArray());
+            }
         }
     }
 
@@ -313,71 +383,80 @@ final class SecurityEventDispatcher {
     }
 
     List<ClaimedDelivery> claimBatchInSession(KeycloakSession session, int limit) {
+        SecurityEventConfig.Snapshot liveCfg;
+        try {
+            liveCfg = config.load();
+        } catch (RuntimeException e) {
+            LOG.errorf("cn_security_event_claim_skipped_config_unavailable error=%s", e.getMessage());
+            return List.of();
+        }
+
         EntityManager em = session.getProvider(JpaConnectionProvider.class).getEntityManager();
         long nowSec = clock.instant().getEpochSecond();
         long leaseUntil = nowSec + LEASE_SECONDS;
-        List<String> ids = selectClaimableDeliveryIds(em, nowSec, limit);
-        if (ids.isEmpty()) return List.of();
+        var claimed = new ArrayList<ClaimedDelivery>(limit);
+        for (int round = 0; round < MAX_DELIVERIES_PER_DRAIN && claimed.isEmpty(); round++) {
+            List<String> ids = selectClaimableDeliveryIds(em, nowSec, limit);
+            if (ids.isEmpty()) break;
+            boolean quarantinedAny = false;
+            for (String id : ids) {
+                SecurityEventDeliveryEntity d = em.find(SecurityEventDeliveryEntity.class, id);
+                if (d == null) continue;
+                SecurityEventOutboxEntity o = em.find(SecurityEventOutboxEntity.class, d.getEventId());
+                if (o == null) continue;
 
-        SecurityEventConfig.Snapshot liveCfg = null;
-        try {
-            liveCfg = config.load();
-        } catch (RuntimeException ignored) {
-            // Live routing refresh is best-effort; committed outbox issuer + delivery route stay usable.
-        }
-
-        var claimed = new ArrayList<ClaimedDelivery>(ids.size());
-        for (String id : ids) {
-            SecurityEventDeliveryEntity d = em.find(SecurityEventDeliveryEntity.class, id);
-            if (d == null) continue;
-            SecurityEventOutboxEntity o = em.find(SecurityEventOutboxEntity.class, d.getEventId());
-            if (o == null) continue;
-
-            // Refresh transport endpointUrl/audienceOrigin if live config updated them for the same targetId,
-            // while keeping the event's immutable (sourceRef, issuer) snapshot intact.
-            String endpointUrl = d.getEndpointUrl();
-            String audienceOrigin = d.getAudienceOrigin();
-            if (liveCfg != null) {
+                // Strictly scope routing to THIS event's owning realm; never resolve another realm via sourceRef.
                 var realm = session.realms() == null ? null : session.realms().getRealm(o.getRealmId());
                 String realmName = realm == null ? null : realm.getName();
-                var realmCfg = liveCfg.forSourceOrRealm(o.getSourceRef(), realmName, o.getRealmId());
+                var realmCfg = liveCfg.forRealmIdentity(realmName, o.getRealmId());
                 var liveTarget = realmCfg == null ? null : realmCfg.targetById(d.getTargetId());
-                if (liveTarget != null) {
-                    endpointUrl = liveTarget.endpointUrl();
-                    audienceOrigin = liveTarget.audienceOrigin();
-                    d.setEndpointUrl(endpointUrl);
-                    d.setAudienceOrigin(audienceOrigin);
-                } else {
-                    LOG.warnf("cn_security_event_target_missing_in_live_config deliveryId=%s targetId=%s",
-                            d.getDeliveryId(), d.getTargetId());
+                if (liveTarget == null) {
+                    // Target or realm was removed from live config: fail-closed into QUARANTINED without signing/sending.
+                    long alertCount = quarantinedAlerts.incrementAndGet();
+                    LOG.errorf("cn_security_event_delivery_target_removed deliveryId=%s eventId=%s realmId=%s targetId=%s alertCount=%d",
+                            d.getDeliveryId(), o.getEventId(), o.getRealmId(), d.getTargetId(), alertCount);
+                    d.setStatus(SecurityEventModels.DeliveryStatus.QUARANTINED.name());
+                    d.setNextAttemptAt(null);
+                    d.setLockedUntil(null);
+                    d.setLeaseToken(null);
+                    d.setLastErrorCode("TARGET_REMOVED");
+                    quarantinedAny = true;
+                    continue;
                 }
+
+                // Refresh transport route from live config while preserving the event's immutable (sourceRef, issuer).
+                String endpointUrl = liveTarget.endpointUrl();
+                String audienceOrigin = liveTarget.audienceOrigin();
+                d.setEndpointUrl(endpointUrl);
+                d.setAudienceOrigin(audienceOrigin);
+
+                String leaseToken = Crypto.randomHex(16);
+                d.setLockedUntil(leaseUntil);
+                d.setLeaseToken(leaseToken);
+
+                claimed.add(new ClaimedDelivery(
+                        d.getDeliveryId(),
+                        o.getEventId(),
+                        o.getRealmId(),
+                        o.getSourceRef(),
+                        o.getIssuer(),
+                        o.getSubject(),
+                        d.getTargetId(),
+                        endpointUrl,
+                        audienceOrigin,
+                        SecurityEventModels.EventType.valueOf(o.getEventType()),
+                        o.getOccurredAtSec(),
+                        SecurityEventModels.AccountStatus.valueOf(o.getAccountStatus()),
+                        o.getStateVersion(),
+                        o.getRevocationVersion(),
+                        o.getRevokedThroughSec(),
+                        d.getAttemptCount(),
+                        leaseUntil,
+                        leaseToken));
             }
-
-            String leaseToken = Crypto.randomHex(16);
-            d.setLockedUntil(leaseUntil);
-            d.setLeaseToken(leaseToken);
-
-            claimed.add(new ClaimedDelivery(
-                    d.getDeliveryId(),
-                    o.getEventId(),
-                    o.getRealmId(),
-                    o.getSourceRef(),
-                    o.getIssuer(),
-                    o.getSubject(),
-                    d.getTargetId(),
-                    endpointUrl,
-                    audienceOrigin,
-                    SecurityEventModels.EventType.valueOf(o.getEventType()),
-                    o.getOccurredAtSec(),
-                    SecurityEventModels.AccountStatus.valueOf(o.getAccountStatus()),
-                    o.getStateVersion(),
-                    o.getRevocationVersion(),
-                    o.getRevokedThroughSec(),
-                    d.getAttemptCount(),
-                    leaseUntil,
-                    leaseToken));
+            em.flush();
+            if (!quarantinedAny) break;
         }
-        em.flush();
         return claimed;
     }
 
@@ -415,9 +494,9 @@ final class SecurityEventDispatcher {
             Thread.currentThread().interrupt();
             return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), null, "TRANSPORT_INTERRUPTED");
         } catch (TotalTimeoutException e) {
-            return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), null, "TRANSPORT_TIMEOUT");
+            return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), e.httpStatus(), "TRANSPORT_TIMEOUT");
         } catch (ResponseTooLargeException e) {
-            return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), null, "RESPONSE_TOO_LARGE");
+            return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), e.httpStatus(), "RESPONSE_TOO_LARGE");
         } catch (IOException | RuntimeException e) {
             return retryableOutcome(claim, attempt, clock.instant().getEpochSecond(), null, "TRANSPORT_ERROR");
         }
@@ -431,7 +510,7 @@ final class SecurityEventDispatcher {
     DeliveryOutcome classifyResponse(ClaimedDelivery claim, int attempt, long finishedAtSec, HttpResult result) {
         int status = result.statusCode();
         if (status == 200) {
-            JsonNode json = tryParseObject(result.body());
+            JsonNode json = parseStrictObject(result.body());
             JsonNode data = json == null ? null : json.get("data");
             if (data != null && data.isObject()) {
                 String processingStatus = textField(data, "processingStatus");
@@ -528,10 +607,12 @@ final class SecurityEventDispatcher {
         if (SecurityEventModels.DeliveryStatus.DELIVERED.name().equals(entity.getStatus())) {
             return;
         }
-        // Only a verified DELIVERED receipt may finalize regardless of a concurrent replay/lease takeover;
-        // any non-DELIVERED outcome must match this claim's unique 128-bit leaseToken.
-        if (outcome.nextStatus() != SecurityEventModels.DeliveryStatus.DELIVERED
-                && !Objects.equals(entity.getLeaseToken(), claim.leaseToken())) {
+        boolean sameLease = Objects.equals(entity.getLeaseToken(), claim.leaseToken());
+        boolean sameRoute = Objects.equals(entity.getEndpointUrl(), claim.endpointUrl())
+                && Objects.equals(entity.getAudienceOrigin(), claim.audienceOrigin());
+        // Cross-lease finalization is allowed ONLY for a verified DELIVERED receipt from the EXACT same route;
+        // if ops changed endpointUrl/audienceOrigin and replayed, a stale 200 from the old route is rejected.
+        if (!(outcome.nextStatus() == SecurityEventModels.DeliveryStatus.DELIVERED && sameRoute) && !sameLease) {
             return;
         }
         entity.setStatus(outcome.nextStatus().name());
@@ -596,11 +677,14 @@ final class SecurityEventDispatcher {
         return Math.max(1L, Math.round(baseSeconds * factor));
     }
 
-    private static JsonNode tryParseObject(String body) {
+    /** Parses strictly ONE complete JSON object with no duplicate keys and no trailing tokens/garbage. */
+    static JsonNode parseStrictObject(String body) {
         if (body == null || body.isBlank()) return null;
-        try {
-            JsonNode node = JsonSerialization.mapper.readTree(body);
-            return node != null && node.isObject() ? node : null;
+        try (JsonParser parser = STRICT_JSON_MAPPER.createParser(body)) {
+            JsonNode node = STRICT_JSON_MAPPER.readTree(parser);
+            if (node == null || !node.isObject()) return null;
+            if (parser.nextToken() != null) return null;
+            return node;
         } catch (IOException e) {
             return null;
         }
@@ -612,7 +696,7 @@ final class SecurityEventDispatcher {
     }
 
     private static String extractErrorCode(String body, String fallback) {
-        JsonNode json = tryParseObject(body);
+        JsonNode json = parseStrictObject(body);
         if (json != null) {
             JsonNode data = json.get("data");
             if (data != null && data.isObject() && data.has("reasonCode") && data.get("reasonCode").isTextual()) {

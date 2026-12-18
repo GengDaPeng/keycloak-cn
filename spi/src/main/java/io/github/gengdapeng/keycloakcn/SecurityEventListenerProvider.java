@@ -10,6 +10,7 @@ import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.events.Event;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventListenerProviderFactory;
+import org.keycloak.events.EventType;
 import org.keycloak.events.admin.AdminEvent;
 import org.keycloak.events.admin.OperationType;
 import org.keycloak.events.admin.ResourceType;
@@ -63,8 +64,27 @@ public final class SecurityEventListenerProvider implements EventListenerProvide
 
     @Override
     public void onEvent(Event event) {
-        // Strictly NO-OP for user-facing login/logout/profile/password/REVOKE_GRANT events.
-        // Self-service account deletion is captured transactionally via UserModel.UserRemovedEvent.
+        // Strictly ignore ordinary login/logout/profile/password/REVOKE_GRANT/temporary-lockout user events.
+        // Only capture native permanent brute-force lockout (which calls user.setEnabled(false)) so central
+        // security state never drifts from Keycloak's enabled flag. Self-service account deletion is captured
+        // via UserModel.UserRemovedEvent.
+        if (event == null || event.getType() != EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT) return;
+        if (!config.isTargetsConfigured()) return;
+        if (event.getError() != null && !event.getError().isBlank()) return;
+        if (event.getRealmId() == null || event.getUserId() == null || event.getUserId().isBlank()) return;
+        RealmModel realm = session.realms().getRealm(event.getRealmId());
+        if (realm == null) return;
+        try {
+            SecurityEventConfig.RealmConfig realmCfg = config.forRealm(realm);
+            if (realmCfg == null) return;
+            UserModel user = session.users().getUserById(realm, event.getUserId());
+            if (user == null || user.isServiceAccount()) return;
+            store.recordAccountStatusFlip(session, realm, realmCfg, user.getId(), false);
+        } catch (RuntimeException e) {
+            abortActiveTransaction(session, "Security event permanent lockout capture failed", e);
+            LOG.errorf(e, "cn_security_event_lockout_capture_failed realm=%s subject=%s", realm.getName(), event.getUserId());
+            throw e;
+        }
     }
 
     @Override

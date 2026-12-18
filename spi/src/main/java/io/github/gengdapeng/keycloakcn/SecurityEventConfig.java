@@ -1,14 +1,19 @@
 package io.github.gengdapeng.keycloakcn;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -17,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -38,6 +44,7 @@ final class SecurityEventConfig {
     static final String PLATFORM_TARGET_ID = "PLATFORM";
     static final long DEFAULT_POLL_INTERVAL_MS = 5_000L;
     private static final long MAX_CONFIG_BYTES = 256L * 1024L;
+    private static final int MAX_ROTATION_RETRIES = 3;
     private static final Pattern SCHOOL_TARGET_ID = Pattern.compile("^org_[a-f0-9]{24}$");
     private static final Set<String> ROOT_KEYS = Set.of("version", "realms");
     private static final Set<String> REALM_KEYS = Set.of("realm", "sourceRef", "issuer", "targets");
@@ -63,24 +70,24 @@ final class SecurityEventConfig {
         }
     }
 
-    record Snapshot(Map<String, RealmConfig> byRealm, Map<String, RealmConfig> bySourceRef) {
-        static final Snapshot EMPTY = new Snapshot(Map.of(), Map.of());
+    record Snapshot(Map<String, RealmConfig> byRealm) {
+        static final Snapshot EMPTY = new Snapshot(Map.of());
 
         RealmConfig forRealm(RealmModel realm) {
             if (realm == null) return null;
-            var byName = realm.getName() == null ? null : byRealm.get(realm.getName());
-            if (byName != null) return byName;
-            return realm.getId() == null ? null : byRealm.get(realm.getId());
+            return forRealmIdentity(realm.getName(), realm.getId());
         }
 
-        RealmConfig forSourceOrRealm(String sourceRef, String realmName, String realmId) {
-            if (sourceRef != null && bySourceRef.containsKey(sourceRef)) return bySourceRef.get(sourceRef);
+        /** Strict realm-scoped lookup: never matches another realm via sourceRef. */
+        RealmConfig forRealmIdentity(String realmName, String realmId) {
             if (realmName != null && byRealm.containsKey(realmName)) return byRealm.get(realmName);
             return realmId == null ? null : byRealm.get(realmId);
         }
     }
 
-    record FileStamp(long mtimeNanos, long size) {}
+    record FileStamp(Object fileKey, java.time.Instant mtime, long size) {}
+
+    record ProtectedFileContent(FileStamp stamp, String content) {}
 
     private record Cached(Path path, FileStamp stamp, Snapshot snapshot) {}
 
@@ -127,13 +134,13 @@ final class SecurityEventConfig {
         Path path = Path.of(file.strip());
         Cached current = cached;
         try {
-            FileStamp stamp = inspectProtectedFile(path, MAX_CONFIG_BYTES);
-            if (current != null && current.path().equals(path) && current.stamp().equals(stamp)) {
+            FileStamp liveStamp = inspectProtectedStamp(path, MAX_CONFIG_BYTES);
+            if (current != null && current.path().equals(path) && current.stamp().equals(liveStamp)) {
                 return current.snapshot();
             }
-            String content = Files.readString(path, StandardCharsets.UTF_8);
-            Snapshot parsed = parse(content, allowInsecureHttp());
-            cached = new Cached(path, stamp, parsed);
+            ProtectedFileContent loaded = readProtectedFileAtomically(path, MAX_CONFIG_BYTES);
+            Snapshot parsed = parse(loaded.content(), allowInsecureHttp());
+            cached = new Cached(path, loaded.stamp(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             LOG.errorf("cn_security_event_targets_load_failed error=%s", e.getMessage());
@@ -150,27 +157,69 @@ final class SecurityEventConfig {
     }
 
     /**
-     * Enforces protected-file invariants matching jwxt's protected-file boundary:
-     * non-symlink regular file, bounded positive size, and owner-only POSIX mode (0400 or 0600).
+     * Reads a protected file using a single {@code O_NOFOLLOW} {@link FileChannel} with streaming byte cap
+     * and pre/post inode + permission + mtime verification so atomic file swaps or chmod races cannot slip
+     * past validation.
      */
-    static FileStamp inspectProtectedFile(Path path, long maxBytes) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    static ProtectedFileContent readProtectedFileAtomically(Path path, long maxBytes) throws IOException {
+        for (int attempt = 0; attempt < MAX_ROTATION_RETRIES; attempt++) {
+            FileStamp pre = inspectProtectedStamp(path, maxBytes);
+            byte[] bytes;
+            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                long channelSize = channel.size();
+                if (channelSize <= 0 || channelSize > maxBytes) {
+                    throw new IllegalArgumentException("Protected configuration file size is out of bounds");
+                }
+                bytes = readBounded(channel, (int) maxBytes);
+            }
+            FileStamp post = inspectProtectedStamp(path, maxBytes);
+            if (pre.equals(post) && bytes.length == post.size()) {
+                return new ProtectedFileContent(post, new String(bytes, StandardCharsets.UTF_8));
+            }
+        }
+        throw new IOException("Protected configuration file changed concurrently during verification");
+    }
+
+    static FileStamp inspectProtectedStamp(Path path, long maxBytes) throws IOException {
+        PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        BasicFileAttributes attrs;
+        if (posix != null) {
+            PosixFileAttributes pAttrs = posix.readAttributes();
+            Set<PosixFilePermission> perms = pAttrs.permissions();
+            if (!perms.equals(ALLOWED_0600) && !perms.equals(ALLOWED_0400)) {
+                throw new IllegalArgumentException("Protected configuration file mode must be 0600 or 0400");
+            }
+            attrs = pAttrs;
+        } else {
+            attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        }
         if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
             throw new IllegalArgumentException("Protected configuration path must be a regular non-symlink file");
         }
         if (attrs.size() <= 0 || attrs.size() > maxBytes) {
             throw new IllegalArgumentException("Protected configuration file size is out of bounds");
         }
-        PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (posix != null) {
-            Set<PosixFilePermission> perms = posix.readAttributes().permissions();
-            if (!perms.equals(ALLOWED_0600) && !perms.equals(ALLOWED_0400)) {
-                throw new IllegalArgumentException("Protected configuration file mode must be 0600 or 0400");
+        return new FileStamp(attrs.fileKey(), attrs.lastModifiedTime().toInstant(), attrs.size());
+    }
+
+    private static byte[] readBounded(FileChannel channel, int maxBytes) throws IOException {
+        var out = new ByteArrayOutputStream();
+        ByteBuffer buf = ByteBuffer.allocate(Math.min(8192, maxBytes + 1));
+        int total = 0;
+        while (true) {
+            buf.clear();
+            int read = channel.read(buf);
+            if (read < 0) break;
+            total += read;
+            if (total > maxBytes) {
+                throw new IllegalArgumentException("Protected configuration file size exceeds limit");
             }
+            out.write(buf.array(), 0, read);
         }
-        long mtimeNanos = attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
-                + attrs.lastModifiedTime().toInstant().getNano();
-        return new FileStamp(mtimeNanos, attrs.size());
+        if (total <= 0) {
+            throw new IllegalArgumentException("Protected configuration file is empty");
+        }
+        return out.toByteArray();
     }
 
     static Snapshot parse(String jsonText, boolean allowInsecureHttp) {
@@ -192,7 +241,7 @@ final class SecurityEventConfig {
             throw new IllegalArgumentException("Security event targets realms must be a non-empty array");
         }
         var byRealm = new HashMap<String, RealmConfig>();
-        var bySourceRef = new HashMap<String, RealmConfig>();
+        var seenSourceRefs = new HashSet<String>();
         for (JsonNode realmNode : realmsNode) {
             if (!realmNode.isObject()) {
                 throw new IllegalArgumentException("Each realm entry must be a JSON object");
@@ -204,7 +253,7 @@ final class SecurityEventConfig {
             if (byRealm.containsKey(realm)) {
                 throw new IllegalArgumentException("Duplicate realm in targets file: " + realm);
             }
-            if (bySourceRef.containsKey(sourceRef)) {
+            if (!seenSourceRefs.add(sourceRef)) {
                 throw new IllegalArgumentException("Duplicate sourceRef in targets file: " + sourceRef);
             }
             JsonNode targetsNode = realmNode.get("targets");
@@ -231,9 +280,8 @@ final class SecurityEventConfig {
             }
             var cfg = new RealmConfig(realm, sourceRef, issuer, List.copyOf(targets));
             byRealm.put(realm, cfg);
-            bySourceRef.put(sourceRef, cfg);
         }
-        return new Snapshot(Map.copyOf(byRealm), Map.copyOf(bySourceRef));
+        return new Snapshot(Map.copyOf(byRealm));
     }
 
     private static String validateTargetId(String targetId) {

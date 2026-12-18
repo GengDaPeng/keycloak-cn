@@ -131,13 +131,14 @@ final class SecurityEventSigner {
         Path path = Path.of(file.strip());
         CachedKey current = cached;
         try {
-            SecurityEventConfig.FileStamp stamp = SecurityEventConfig.inspectProtectedFile(path, MAX_KEY_BYTES);
-            if (current != null && current.path().equals(path) && current.stamp().equals(stamp)) {
+            SecurityEventConfig.FileStamp liveStamp = SecurityEventConfig.inspectProtectedStamp(path, MAX_KEY_BYTES);
+            if (current != null && current.path().equals(path) && current.stamp().equals(liveStamp)) {
                 return current.key();
             }
-            String content = Files.readString(path, StandardCharsets.UTF_8);
-            SigningKey parsed = parseKeyFile(content);
-            cached = new CachedKey(path, stamp, parsed);
+            SecurityEventConfig.ProtectedFileContent loaded =
+                    SecurityEventConfig.readProtectedFileAtomically(path, MAX_KEY_BYTES);
+            SigningKey parsed = parseKeyFile(loaded.content());
+            cached = new CachedKey(path, loaded.stamp(), parsed);
             return parsed;
         } catch (IOException | RuntimeException e) {
             LOG.error("cn_security_event_signing_key_load_failed");

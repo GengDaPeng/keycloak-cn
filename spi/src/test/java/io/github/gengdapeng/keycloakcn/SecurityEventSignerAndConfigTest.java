@@ -8,6 +8,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.KeyFactory;
@@ -111,7 +112,7 @@ class SecurityEventSignerAndConfigTest {
 
         // 0600 regular file loads cleanly
         var snap = config.load();
-        var realmCfg = snap.forSourceOrRealm(null, "jwxt-local", "id-1");
+        var realmCfg = snap.forRealmIdentity("jwxt-local", "id-1");
         assertNotNull(realmCfg);
         assertEquals("kc-central-main", realmCfg.sourceRef());
         assertEquals("https://idp.eduphic.cn/realms/jwxt-local", realmCfg.issuer());
@@ -152,7 +153,17 @@ class SecurityEventSignerAndConfigTest {
         Files.writeString(file, updated, StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(file, MODE_0400);
         Files.setLastModifiedTime(file, FileTime.from(Instant.now().plusSeconds(5)));
-        assertEquals(3, config.load().forSourceOrRealm(null, "jwxt-local", null).targets().size());
+        assertEquals(3, config.load().forRealmIdentity("jwxt-local", null).targets().size());
+        Files.setPosixFilePermissions(file, MODE_0600);
+
+        // RR-011: atomic rename rotation (new inode, even with identical mtime!) reloads cleanly via single-FD O_NOFOLLOW
+        FileTime preservedTime = Files.getLastModifiedTime(file);
+        Path staged = tempDir.resolve("targets.json.tmp");
+        Files.writeString(staged, initial, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(staged, MODE_0400);
+        Files.setLastModifiedTime(staged, preservedTime);
+        Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        assertEquals(2, config.load().forRealmIdentity("jwxt-local", null).targets().size());
         Files.setPosixFilePermissions(file, MODE_0600);
     }
 
@@ -305,10 +316,11 @@ class SecurityEventSignerAndConfigTest {
         assertEquals("kid-v1", t1.kid());
         verifyJws(t1.compactJws(), "EdDSA", kp1.getPublic());
 
-        // Rotate key on disk with 0400 permissions
-        Files.writeString(keyFile, keyFileJson("kid-v2", "EdDSA", kp2), StandardCharsets.UTF_8);
-        Files.setPosixFilePermissions(keyFile, MODE_0400);
-        Files.setLastModifiedTime(keyFile, FileTime.from(Instant.now().plusSeconds(5)));
+        // Rotate key via atomic rename with 0400 permissions (RR-011)
+        Path stagedKey = tempDir.resolve("signing.json.tmp");
+        Files.writeString(stagedKey, keyFileJson("kid-v2", "EdDSA", kp2), StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(stagedKey, MODE_0400);
+        Files.move(stagedKey, keyFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
 
         var t2 = signer.sign(input, Instant.ofEpochSecond(1_797_000_010L));
         assertEquals("kid-v2", t2.kid());
