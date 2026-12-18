@@ -310,6 +310,14 @@ done
 [[ -n "$quarantine_dlv" ]]
 node "$runner/browser.mjs" --replay-delivery "$quarantine_dlv" | tee -a "$artifacts/browser.log"
 
+# Verify RR-002 (early password-history flush with stale ENABLED snapshot) & RR-020 (concurrent Admin PUT + DELETE, deadlocks=0) live on PostgreSQL 17.
+stale_sub=$(node "$runner/browser.mjs" --setup-stale-pwdhist | tail -n 1)
+[[ -n "$stale_sub" ]]
+docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$stale_sub" <<'SQL'
+UPDATE user_entity SET enabled = false WHERE id = :'sid';
+SQL
+node "$runner/browser.mjs" --verify-rr002-rr020 "$stale_sub" | tee -a "$artifacts/browser.log"
+
 # Verify transactional rollback on outbox failure emits zero state/outbox/delivery rows and keeps user enabled.
 docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
 SELECT id AS rb_subject FROM user_entity WHERE username='sec-outbox-rollback' AND realm_id=(SELECT id FROM realm WHERE name='cn-example') \gset

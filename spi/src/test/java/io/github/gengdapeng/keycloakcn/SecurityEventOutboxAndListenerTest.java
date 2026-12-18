@@ -124,7 +124,8 @@ class SecurityEventOutboxAndListenerTest {
                 SecurityEventConfig.ENV_SIGNING_KEY_FILE, keyFile.toString());
         config = new SecurityEventConfig(env::get);
         signer = new SecurityEventSigner(env::get);
-        store = new SecurityEventStore(clock, wakeupCount::incrementAndGet, (e, rId, sub) -> committedUserEnabled.get());
+        store = new SecurityEventStore(clock, wakeupCount::incrementAndGet,
+                (e, rId, sub) -> new SecurityEventStore.CommittedEnabledState(true, committedUserEnabled.get()));
 
         em = mock(EntityManager.class);
         jpaTx = mock(EntityTransaction.class);
@@ -933,6 +934,61 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals(1, claimed.size());
         assertEquals("https://school-a-post-lock.eduphic.cn/api/v1/auth/security-events", claimed.getFirst().endpointUrl());
         assertEquals("https://school-a-post-lock.eduphic.cn/api/v1/auth/security-events", schoolDlv.getEndpointUrl());
+    }
+
+    @Test
+    void rr020StatusFlipLocksUserEntityBeforeAdvisoryLockAndSkipsDeletedRow() {
+        var lockOrder = new ArrayList<String>();
+        var orderedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet, (e, rId, sub) -> {
+            lockOrder.add("user_entity_for_update");
+            return new SecurityEventStore.CommittedEnabledState(true, Boolean.TRUE);
+        });
+        doAnswer(inv -> {
+            lockOrder.add("cn_sec_state_persist");
+            Object entity = inv.getArgument(0);
+            if (entity instanceof SubjectSecurityStateEntity s) {
+                states.put(new SubjectSecurityStateId(s.getRealmId(), s.getSubject()), s);
+            } else if (entity instanceof SecurityEventOutboxEntity o) {
+                outbox.put(o.getEventId(), o);
+            } else if (entity instanceof SecurityEventDeliveryEntity d) {
+                deliveries.put(d.getDeliveryId(), d);
+            }
+            return null;
+        }).when(em).persist(any());
+
+        var recorded = orderedStore.recordAccountStatusFlip(session, realm, config.forRealm(realm), "user-1", false);
+        assertNotNull(recorded);
+        assertEquals("user_entity_for_update", lockOrder.getFirst());
+
+        // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, flip returns null cleanly
+        var deletedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet,
+                (e, rId, sub) -> new SecurityEventStore.CommittedEnabledState(false, null));
+        assertNull(deletedStore.recordAccountStatusFlip(session, realm, config.forRealm(realm), "user-gone", false));
+    }
+
+    @Test
+    void rr021SlowConfigLoadStillGrantsFreshFullLeaseAtAdmissionTime() {
+        listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/logout", null), false);
+        commitHooks();
+        var schoolDlv = deliveries.values().stream().filter(d -> SCHOOL_A.equals(d.getTargetId())).findFirst().orElseThrow();
+        deliveries.values().stream().filter(d -> "PLATFORM".equals(d.getTargetId())).findFirst().orElseThrow().setStatus("DELIVERED");
+
+        var slowConfig = spy(config);
+        doAnswer(inv -> {
+            // Simulate a 45s filesystem/mount stall (> 30s LEASE_SECONDS) during config.load()
+            clock.advance(45);
+            return inv.callRealMethod();
+        }).when(slowConfig).load();
+
+        var dispatcher = new SecurityEventDispatcher(slowConfig, signer,
+                (url, bearer) -> new SecurityEventDispatcher.HttpResult(503, "{}"), clock, base -> base);
+
+        var claimed = dispatcher.claimBatchInSession(session, 1);
+        assertEquals(1, claimed.size());
+        long nowAfterLoad = clock.instant().getEpochSecond();
+        assertEquals(nowAfterLoad + SecurityEventDispatcher.LEASE_SECONDS, claimed.getFirst().leaseUntil(),
+                "Lease expiry must be computed AFTER slow config load so full 30s lease remains for HTTP");
+        assertEquals(nowAfterLoad + SecurityEventDispatcher.LEASE_SECONDS, schoolDlv.getLockedUntil());
     }
 
     @Test

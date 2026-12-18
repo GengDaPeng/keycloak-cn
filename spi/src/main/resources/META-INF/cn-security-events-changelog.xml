@@ -120,4 +120,29 @@
       <column name="locked_until"/>
     </createIndex>
   </changeSet>
+
+  <changeSet id="cn-security-events-2" author="keycloak-cn" dbms="postgresql">
+    <sql splitStatements="false"><![CDATA[
+      CREATE OR REPLACE FUNCTION cn_sec_capture_user_enabled_change() RETURNS trigger AS $$
+      DECLARE
+        guc_key text;
+      BEGIN
+        IF OLD.enabled IS DISTINCT FROM NEW.enabled THEN
+          guc_key := 'cn_sec.prev_' || md5(NEW.realm_id || ':' || NEW.id);
+          IF current_setting(guc_key, true) IS NULL THEN
+            PERFORM set_config(guc_key, CASE WHEN OLD.enabled THEN 'true' ELSE 'false' END, true);
+          END IF;
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS trg_cn_sec_user_enabled_change ON user_entity;
+      CREATE TRIGGER trg_cn_sec_user_enabled_change
+        BEFORE UPDATE OF enabled ON user_entity
+        FOR EACH ROW
+        WHEN (OLD.enabled IS DISTINCT FROM NEW.enabled)
+        EXECUTE FUNCTION cn_sec_capture_user_enabled_change();
+    ]]></sql>
+  </changeSet>
 </databaseChangeLog>

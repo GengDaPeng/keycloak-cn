@@ -133,6 +133,23 @@ class SecurityEventSignerAndConfigTest {
                 Map.of(SecurityEventConfig.ENV_TARGETS_FILE, symlinkDir.resolve("targets.json").toString())::get);
         assertThrows(IllegalStateException.class, symlinkDirConfig::load);
 
+        // Relative path segments (..) and non-sticky world-writable ancestor directories must also be rejected (RR-011)
+        var dotDotConfig = new SecurityEventConfig(
+                Map.of(SecurityEventConfig.ENV_TARGETS_FILE, secDir.toString() + "/../sec/targets.json")::get);
+        assertThrows(IllegalStateException.class, dotDotConfig::load);
+
+        Path openAncestor = Files.createDirectory(tempDir.resolve("open-ancestor"));
+        Files.setPosixFilePermissions(openAncestor, EnumSet.allOf(PosixFilePermission.class)); // 0777 non-sticky
+        Path nestedSec = Files.createDirectory(openAncestor.resolve("sec"));
+        Files.setPosixFilePermissions(nestedSec, MODE_0700);
+        Path nestedTargets = nestedSec.resolve("targets.json");
+        Files.writeString(nestedTargets, initial, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(nestedTargets, MODE_0600);
+        var openAncestorConfig = new SecurityEventConfig(
+                Map.of(SecurityEventConfig.ENV_TARGETS_FILE, nestedTargets.toString())::get);
+        assertThrows(IllegalStateException.class, openAncestorConfig::load);
+        Files.setPosixFilePermissions(openAncestor, MODE_0700);
+
         // 0600 regular file inside 0700 dir loads cleanly
         var snap = config.load();
         var realmCfg = snap.forRealmIdentity("jwxt-local", "id-1");

@@ -388,13 +388,12 @@ final class SecurityEventDispatcher {
         }
 
         EntityManager em = session.getProvider(JpaConnectionProvider.class).getEntityManager();
-        long nowSec = clock.instant().getEpochSecond();
-        long leaseUntil = nowSec + LEASE_SECONDS;
         var claimed = new ArrayList<ClaimedDelivery>(limit);
         for (int round = 0; round < MAX_DELIVERIES_PER_DRAIN && claimed.isEmpty(); round++) {
             // Acquire FOR UPDATE SKIP LOCKED BEFORE loading live config so claim and replay serialize
             // strictly on the delivery row lock and a worker can never overwrite a newer replay's route (RR-009).
-            List<String> ids = selectClaimableDeliveryIds(em, nowSec, limit);
+            long scanNowSec = clock.instant().getEpochSecond();
+            List<String> ids = selectClaimableDeliveryIds(em, scanNowSec, limit);
             if (ids.isEmpty()) break;
 
             SecurityEventConfig.Snapshot liveCfg;
@@ -438,6 +437,8 @@ final class SecurityEventDispatcher {
                 d.setEndpointUrl(endpointUrl);
                 d.setAudienceOrigin(audienceOrigin);
 
+                // Compute fresh lease expiry AFTER config load and any quarantine scan rounds (RR-021).
+                long leaseUntil = clock.instant().getEpochSecond() + LEASE_SECONDS;
                 String leaseToken = Crypto.randomHex(16);
                 d.setLockedUntil(leaseUntil);
                 d.setLeaseToken(leaseToken);

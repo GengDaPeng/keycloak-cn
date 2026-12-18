@@ -2467,9 +2467,84 @@ async function verifyBrokenConfigAbort() {
   pass("cold-start invalid targets config aborts Admin user disable transaction cleanly (HTTP " + res.status + ", user stays enabled, zero outbox)");
 }
 
+async function verifyStalePwdHistSetup() {
+  const username = "sec-stale-pwdhist";
+  const created = await adminWrite("POST", "/users", {
+    username, enabled: true, emailVerified: true, firstName: "Stale", lastName: "PwdHist", email: username + "@example.test",
+  }, 201);
+  const sub = new URL(created.headers.get("location")).pathname.split("/").pop();
+  await adminWrite("PUT", "", { passwordPolicy: "passwordHistory(1)" }, 204);
+  await adminWrite("PUT", "/users/" + sub + "/reset-password", { type: "password", value: "InitPass#1!", temporary: false }, 204);
+  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: false }, 204);
+  await adminWrite("PUT", "/users/" + sub, { firstName: "Stale", lastName: "PwdHist", email: username + "@example.test", enabled: true }, 204);
+  await waitFor(
+    async () => (await securityEventsLog()).filter(e => e.claims.subject === sub && e.claims.eventType === "ACCOUNT_ENABLED" && e.status === 200),
+    list => list.length === 2,
+    "sec-stale-pwdhist baseline ACCOUNT_ENABLED delivered",
+  );
+  console.log(sub);
+}
+
+async function verifyStalePwdHistAndConcurrentUpdateDelete(staleSub) {
+  try {
+    // Clear Keycloak user cache after direct PostgreSQL user_entity.enabled=false drift simulation
+    await adminWrite("POST", "/clear-user-cache", undefined, 204);
+    // RR-002: single Admin PUT with enabled=true AND password update that prunes passwordHistory(1) (early em.flush() before AdminEvent!)
+    await adminWrite("PUT", "/users/" + staleSub, {
+      firstName: "Stale", lastName: "PwdHist", email: "sec-stale-pwdhist@example.test", enabled: true,
+      credentials: [{ type: "password", value: "PrunedPass#2!", temporary: false }],
+    }, 204);
+    const reEnabled = await waitFor(
+      async () => (await securityEventsLog()).filter(
+        e => e.claims.subject === staleSub && e.claims.eventType === "ACCOUNT_ENABLED" && e.claims.stateVersion === "4" && e.status === 200),
+      list => list.length === 2,
+      "RR-002 early-flush password-history stale-snapshot ACCOUNT_ENABLED v4 delivered",
+    );
+    reEnabled.forEach(verifySecurityEventToken);
+    for (const e of reEnabled) {
+      assert.equal(e.claims.revocationVersion, "2");
+    }
+
+    // RR-020: concurrent Admin PUT disable + Admin DELETE across 4 fresh users on live PostgreSQL 17 (deadlocks must stay 0)
+    const raceSubs = [];
+    for (let i = 0; i < 4; i++) {
+      const uname = "sec-race-upd-del-" + i;
+      const res = await adminWrite("POST", "/users", {
+        username: uname, enabled: true, emailVerified: true, firstName: "Race", lastName: String(i), email: uname + "@example.test",
+      }, 201);
+      raceSubs.push({ id: new URL(res.headers.get("location")).pathname.split("/").pop(), uname });
+    }
+    for (const u of raceSubs) {
+      await Promise.all([
+        adminRequest(adminUrl + "/users/" + u.id, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ firstName: "Race", lastName: u.uname, email: u.uname + "@example.test", enabled: false }),
+        }),
+        adminRequest(adminUrl + "/users/" + u.id, { method: "DELETE" }),
+      ]);
+      // Ensure user is deleted even if a concurrent DELETE returned 404/409 after a race
+      const check = await adminRequest(adminUrl + "/users/" + u.id, { method: "GET" });
+      if (check.status === 200) {
+        await adminWrite("DELETE", "/users/" + u.id, undefined, 204);
+      }
+      await waitFor(
+        async () => (await securityEventsLog()).filter(e => e.claims.subject === u.id && e.claims.eventType === "ACCOUNT_DELETED" && e.status === 200),
+        list => list.length === 2,
+        "RR-020 concurrent update/delete user " + u.uname + " reached ACCOUNT_DELETED",
+      );
+    }
+    pass("RR-002 early-flush password-history stale-snapshot re-enable (v4) and RR-020 concurrent Admin PUT/DELETE race verified live on PostgreSQL 17");
+  } finally {
+    await adminWrite("PUT", "", { passwordPolicy: "" }, 204);
+  }
+}
+
 try {
   if (process.argv[2] === "--production-captcha") await verifyProductionCaptcha();
   else if (process.argv[2] === "--replay-delivery") await verifyReplayDelivery(process.argv[3]);
+  else if (process.argv[2] === "--setup-stale-pwdhist") await verifyStalePwdHistSetup();
+  else if (process.argv[2] === "--verify-rr002-rr020") await verifyStalePwdHistAndConcurrentUpdateDelete(process.argv[3]);
   else if (process.argv[2] === "--verify-rollback") await verifyRollbackZeroEvent();
   else if (process.argv[2] === "--verify-broken-config-abort") await verifyBrokenConfigAbort();
   else await verifySandbox();

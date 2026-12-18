@@ -36,14 +36,17 @@ final class SecurityEventStore {
 
     record AuthorizationRevokedResult(AuthorizationRevokedStatus status, SecurityEventModels.RecordedEvent event) {}
 
+    record CommittedEnabledState(boolean userExists, Boolean committedEnabled) {}
+
     @FunctionalInterface
     interface CommittedEnabledReader {
         /**
-         * Reads the authoritative pre-commit {@code user_entity.enabled} inside the subject advisory lock
-         * without flushing the caller's uncommitted dirty entity state. Returns {@code null} only if this
-         * transaction already flushed {@code user_entity} or on non-PostgreSQL fallbacks.
+         * Locks {@code user_entity} ({@code FOR UPDATE}) and reads the authoritative pre-transaction
+         * {@code enabled} state BEFORE acquiring the {@code cn:sec-state} advisory lock, enforcing one
+         * canonical lock order ({@code user_entity -> cn:sec-state}) across updates and deletions while
+         * preserving exact pre-flip state even when an earlier JPA flush wrote {@code user_entity}.
          */
-        Boolean readCommittedEnabled(EntityManager em, String realmId, String subject);
+        CommittedEnabledState lockAndRead(EntityManager em, String realmId, String subject);
     }
 
     private final Clock clock;
@@ -51,7 +54,7 @@ final class SecurityEventStore {
     private final CommittedEnabledReader committedEnabledReader;
 
     SecurityEventStore(Clock clock, Runnable onCommitWakeup) {
-        this(clock, onCommitWakeup, SecurityEventStore::readPostgresCommittedEnabled);
+        this(clock, onCommitWakeup, SecurityEventStore::lockAndReadPostgresCommittedEnabled);
     }
 
     SecurityEventStore(Clock clock, Runnable onCommitWakeup, CommittedEnabledReader committedEnabledReader) {
@@ -66,10 +69,21 @@ final class SecurityEventStore {
             SecurityEventConfig.RealmConfig config,
             String subject,
             boolean targetEnabled) {
+        EntityManager em = entityManager(session);
+        String realmId = realm.getId();
+        // Acquire user_entity row lock FIRST (before cn:sec-state advisory lock) to match Keycloak's
+        // UserManager.removeUser lock order (user_entity -> cn:sec-state) and prevent AB-BA deadlocks (RR-020).
+        CommittedEnabledState preTx = committedEnabledReader.lockAndRead(em, realmId, subject);
+        if (!preTx.userExists()) {
+            return null;
+        }
+        if (preTx.committedEnabled() != null && preTx.committedEnabled().booleanValue() == targetEnabled) {
+            return null;
+        }
         var eventType = targetEnabled
                 ? SecurityEventModels.EventType.ACCOUNT_ENABLED
                 : SecurityEventModels.EventType.ACCOUNT_DISABLED;
-        return recordTransition(session, realm, config, subject, eventType, targetEnabled, null);
+        return recordTransition(session, realm, config, subject, eventType, targetEnabled, null, preTx.committedEnabled() != null);
     }
 
     SecurityEventModels.RecordedEvent recordAccountDeleted(
@@ -77,7 +91,7 @@ final class SecurityEventStore {
             RealmModel realm,
             SecurityEventConfig.RealmConfig config,
             String subject) {
-        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.ACCOUNT_DELETED, false, null);
+        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.ACCOUNT_DELETED, false, null, false);
     }
 
     SecurityEventModels.RecordedEvent recordSessionsRevoked(
@@ -86,7 +100,7 @@ final class SecurityEventStore {
             SecurityEventConfig.RealmConfig config,
             String subject,
             boolean currentUserEnabled) {
-        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null);
+        return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null, false);
     }
 
     /**
@@ -144,7 +158,7 @@ final class SecurityEventStore {
 
         var recorded = recordTransitionLocked(
                 session, em, realmId, config, subject, state,
-                SecurityEventModels.EventType.AUTHORIZATION_REVOKED, currentUserEnabled, opKey);
+                SecurityEventModels.EventType.AUTHORIZATION_REVOKED, currentUserEnabled, opKey, false);
         if (recorded == null) {
             return new AuthorizationRevokedResult(AuthorizationRevokedStatus.ACCOUNT_DELETED, null);
         }
@@ -158,7 +172,8 @@ final class SecurityEventStore {
             String subject,
             SecurityEventModels.EventType eventType,
             boolean currentUserEnabled,
-            String operationKey) {
+            String operationKey,
+            boolean verifiedAuthoritativeFlip) {
         EntityManager em = entityManager(session);
         String realmId = realm.getId();
         lockSubjectState(em, realmId, subject);
@@ -168,7 +183,7 @@ final class SecurityEventStore {
         if (state != null) {
             em.refresh(state);
         }
-        return recordTransitionLocked(session, em, realmId, config, subject, state, eventType, currentUserEnabled, operationKey);
+        return recordTransitionLocked(session, em, realmId, config, subject, state, eventType, currentUserEnabled, operationKey, verifiedAuthoritativeFlip);
     }
 
     private SecurityEventModels.RecordedEvent recordTransitionLocked(
@@ -180,7 +195,8 @@ final class SecurityEventStore {
             SubjectSecurityStateEntity state,
             SecurityEventModels.EventType eventType,
             boolean currentUserEnabled,
-            String operationKey) {
+            String operationKey,
+            boolean verifiedAuthoritativeFlip) {
         SecurityEventModels.AccountStatus currentStatus =
                 state == null ? null : SecurityEventModels.AccountStatus.valueOf(state.getAccountStatus());
         long currentStateVersion = state == null ? 0L : state.getStateVersion();
@@ -200,13 +216,7 @@ final class SecurityEventStore {
 
         switch (eventType) {
             case ACCOUNT_DISABLED -> {
-                // Inside pg_advisory_xact_lock, compare against the authoritative committed user_entity.enabled:
-                // - suppresses concurrent overlapping Admin PUTs (true->false) where a winner already committed false;
-                // - still emits a real flip when persisted cn_subject_security_state drifted stale.
-                Boolean committedEnabled = committedEnabledReader.readCommittedEnabled(em, realmId, subject);
-                if (committedEnabled != null) {
-                    if (!committedEnabled) return null;
-                } else if (currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
+                if (!verifiedAuthoritativeFlip && currentStatus == SecurityEventModels.AccountStatus.DISABLED) {
                     return null;
                 }
                 nextStatus = SecurityEventModels.AccountStatus.DISABLED;
@@ -215,10 +225,7 @@ final class SecurityEventStore {
                 nextRevokedThrough = monotonicTimestamp(currentRevokedThrough, occurredAtSec);
             }
             case ACCOUNT_ENABLED -> {
-                Boolean committedEnabled = committedEnabledReader.readCommittedEnabled(em, realmId, subject);
-                if (committedEnabled != null) {
-                    if (committedEnabled) return null;
-                } else if (currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
+                if (!verifiedAuthoritativeFlip && currentStatus == SecurityEventModels.AccountStatus.ENABLED) {
                     return null;
                 }
                 nextStatus = SecurityEventModels.AccountStatus.ENABLED;
@@ -391,23 +398,29 @@ final class SecurityEventStore {
         return Crypto.sha256(realmId + "\n" + callerClientId + "\n" + operationId);
     }
 
-    static Boolean readPostgresCommittedEnabled(EntityManager em, String realmId, String subject) {
-        if (!isPostgres(em)) return null;
+    static CommittedEnabledState lockAndReadPostgresCommittedEnabled(EntityManager em, String realmId, String subject) {
+        if (!isPostgres(em)) return new CommittedEnabledState(true, null);
+        // Lock user_entity FOR UPDATE with FlushModeType.COMMIT (before cn:sec-state lock) and consult the
+        // transaction-local pre-update trigger GUC (cn_sec.prev_<md5>) if an earlier flush (e.g. password
+        // history pruning) already updated user_entity.enabled in this transaction.
         List<?> rows = em.createNativeQuery(
-                        "select enabled, (pg_current_xact_id_if_assigned() is not null and age(xmin) = 0) "
-                                + "from user_entity where id = ?1 and realm_id = ?2")
+                        "select enabled, current_setting('cn_sec.prev_' || md5(?2 || ':' || ?1), true) "
+                                + "from user_entity where id = ?1 and realm_id = ?2 for update")
                 .setFlushMode(FlushModeType.COMMIT)
                 .setParameter(1, subject)
                 .setParameter(2, realmId)
                 .getResultList();
-        if (rows.isEmpty()) return null;
-        Object first = rows.getFirst();
-        if (!(first instanceof Object[] cols) || cols.length < 2) return null;
-        if (Boolean.TRUE.equals(cols[1])) {
-            // Current transaction already flushed user_entity; fall back to snapshot comparison.
-            return null;
+        if (rows.isEmpty()) {
+            return new CommittedEnabledState(false, null);
         }
-        return cols[0] instanceof Boolean b ? b : null;
+        Object first = rows.getFirst();
+        if (!(first instanceof Object[] cols) || cols.length < 2) {
+            return new CommittedEnabledState(true, null);
+        }
+        if (cols[1] instanceof String prevSetting && !prevSetting.isEmpty()) {
+            return new CommittedEnabledState(true, Boolean.parseBoolean(prevSetting));
+        }
+        return new CommittedEnabledState(true, cols[0] instanceof Boolean b ? b : null);
     }
 
     static void lockSubjectState(EntityManager em, String realmId, String subject) {
