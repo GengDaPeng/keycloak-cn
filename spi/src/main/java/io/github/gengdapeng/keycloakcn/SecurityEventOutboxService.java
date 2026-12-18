@@ -85,6 +85,27 @@ final class SecurityEventOutboxService {
         }
     }
 
+    void markPermanentLockout(KeycloakSession session, RealmModel realm, String subject) {
+        if (config.isDisabled()) return;
+        SecurityEventConfig.TargetsConfig targets;
+        try {
+            targets = config.loadTargetsOrDisabled();
+        } catch (RuntimeException e) {
+            LOG.warnf(e, "Skipping permanent-lockout marker due to invalid security-event config in realm=%s", realm.getName());
+            return;
+        }
+        if (targets == null || !targets.realms().containsKey(realm.getName())) return;
+        var em = entityManager(session);
+        advisoryLock(em, "cn:sec-state:" + realm.getId() + ":" + subject);
+        var state = em.find(SubjectSecurityStateEntity.class, new SubjectSecurityStateId(realm.getId(), subject),
+                LockModeType.PESSIMISTIC_WRITE);
+        if (state != null && STATUS_ENABLED.equals(state.getAccountStatus()) && !state.isPermanentLockout()) {
+            state.setPermanentLockout(true);
+            state.setUpdatedAt(clock.millis());
+            em.flush();
+        }
+    }
+
     AuthzRevokeResult recordAuthorizationRevoked(KeycloakSession session, RealmModel realm, String callerClientId,
                                                  String subject, String operationId) {
         SecurityEventConfig.TargetsConfig targets;
@@ -200,6 +221,9 @@ final class SecurityEventOutboxService {
                                              SecurityEventConfig.RealmConfig realmConfig, String subject,
                                              String eventType, boolean currentEnabled, String opKey) {
         if (state != null && STATUS_DELETED.equals(state.getAccountStatus())) return null;
+        if (TYPE_DISABLED.equals(eventType) && state != null && STATUS_DISABLED.equals(state.getAccountStatus())) return null;
+        if (TYPE_ENABLED.equals(eventType) && state != null && STATUS_ENABLED.equals(state.getAccountStatus())
+                && !state.isPermanentLockout()) return null;
 
         long nowMs = clock.millis();
         long nowSec = nowMs / 1000L;
@@ -212,40 +236,45 @@ final class SecurityEventOutboxService {
         long nextStateVer;
         long nextRevVer;
         Long nextRevThrough;
+        boolean nextLockout;
         switch (eventType) {
             case TYPE_DISABLED -> {
                 nextStatus = STATUS_DISABLED;
                 nextStateVer = prevStateVer + 1L;
                 nextRevVer = prevRevVer + 1L;
                 nextRevThrough = prevRevThrough == null ? nowSec : Math.max(nowSec, prevRevThrough);
+                nextLockout = false;
             }
             case TYPE_ENABLED -> {
                 nextStatus = STATUS_ENABLED;
                 nextStateVer = prevStateVer + 1L;
                 nextRevVer = prevRevVer;
                 nextRevThrough = prevRevThrough;
+                nextLockout = false;
             }
             case TYPE_DELETED -> {
                 nextStatus = STATUS_DELETED;
                 nextStateVer = prevStateVer + 1L;
                 nextRevVer = prevRevVer + 1L;
                 nextRevThrough = prevRevThrough == null ? nowSec : Math.max(nowSec, prevRevThrough);
+                nextLockout = false;
             }
             case TYPE_SESSIONS_REVOKED, TYPE_AUTHZ_REVOKED -> {
                 nextStatus = prevStatus;
                 nextStateVer = Math.max(1L, prevStateVer);
                 nextRevVer = prevRevVer + 1L;
                 nextRevThrough = prevRevThrough == null ? nowSec : Math.max(nowSec, prevRevThrough);
+                nextLockout = state != null && state.isPermanentLockout();
             }
             default -> throw new IllegalArgumentException("Unsupported security event type: " + eventType);
         }
 
         if (state == null) {
             state = new SubjectSecurityStateEntity(new SubjectSecurityStateId(realmId, subject));
-            applyState(state, nextStatus, nextStateVer, nextRevVer, nextRevThrough, nowMs);
+            applyState(state, nextStatus, nextStateVer, nextRevVer, nextRevThrough, nextLockout, nowMs);
             em.persist(state);
         } else {
-            applyState(state, nextStatus, nextStateVer, nextRevVer, nextRevThrough, nowMs);
+            applyState(state, nextStatus, nextStateVer, nextRevVer, nextRevThrough, nextLockout, nowMs);
         }
 
         var outbox = new SecurityEventOutboxEntity();
@@ -283,11 +312,12 @@ final class SecurityEventOutboxService {
     }
 
     private static void applyState(SubjectSecurityStateEntity state, String status, long stateVer,
-                                   long revVer, Long revThroughSec, long nowMs) {
+                                   long revVer, Long revThroughSec, boolean permanentLockout, long nowMs) {
         state.setAccountStatus(status);
         state.setStateVersion(stateVer);
         state.setRevocationVersion(revVer);
         state.setRevokedThroughSec(revThroughSec);
+        state.setPermanentLockout(permanentLockout);
         state.setUpdatedAt(nowMs);
     }
 

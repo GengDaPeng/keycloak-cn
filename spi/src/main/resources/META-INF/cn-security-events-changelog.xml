@@ -11,6 +11,7 @@
             <column name="state_version" type="BIGINT"><constraints nullable="false"/></column>
             <column name="revocation_version" type="BIGINT"><constraints nullable="false"/></column>
             <column name="revoked_through_sec" type="BIGINT"/>
+            <column name="permanent_lockout" type="BOOLEAN" defaultValueBoolean="false"><constraints nullable="false"/></column>
             <column name="updated_at" type="BIGINT"><constraints nullable="false"/></column>
         </createTable>
         <addPrimaryKey tableName="cn_subject_security_state" columnNames="realm_id, subject"

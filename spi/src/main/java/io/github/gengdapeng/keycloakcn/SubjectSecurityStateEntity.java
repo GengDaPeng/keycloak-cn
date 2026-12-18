@@ -23,6 +23,9 @@ public class SubjectSecurityStateEntity {
     @Column(name = "revoked_through_sec")
     private Long revokedThroughSec;
 
+    @Column(name = "permanent_lockout", nullable = false)
+    private boolean permanentLockout;
+
     @Column(name = "updated_at", nullable = false)
     private long updatedAt;
 
@@ -39,6 +42,8 @@ public class SubjectSecurityStateEntity {
     public void setRevocationVersion(long revocationVersion) { this.revocationVersion = revocationVersion; }
     public Long getRevokedThroughSec() { return revokedThroughSec; }
     public void setRevokedThroughSec(Long revokedThroughSec) { this.revokedThroughSec = revokedThroughSec; }
+    public boolean isPermanentLockout() { return permanentLockout; }
+    public void setPermanentLockout(boolean permanentLockout) { this.permanentLockout = permanentLockout; }
     public long getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(long updatedAt) { this.updatedAt = updatedAt; }
 }

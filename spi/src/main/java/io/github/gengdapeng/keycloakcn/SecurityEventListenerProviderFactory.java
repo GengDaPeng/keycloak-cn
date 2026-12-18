@@ -7,6 +7,7 @@ import org.keycloak.Config;
 import org.keycloak.events.Event;
 import org.keycloak.events.EventListenerProvider;
 import org.keycloak.events.EventListenerProviderFactory;
+import org.keycloak.events.EventType;
 import org.keycloak.events.admin.AdminEvent;
 import org.keycloak.events.admin.OperationType;
 import org.keycloak.events.admin.ResourceType;
@@ -123,6 +124,14 @@ public final class SecurityEventListenerProviderFactory implements EventListener
         public void onEvent(Event event) {
             // Self-service password/phone changes, normal web logout, and single-client REVOKE_GRANT must never emit.
             // Self-service DELETE_ACCOUNT is captured atomically via UserModel.UserRemovedEvent.
+            // Record single-use permanent-lockout evidence (zero outbox write) so subsequent Admin re-enable is not deduped.
+            if (event == null || event.getType() != EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT
+                    || event.getRealmId() == null || event.getUserId() == null) return;
+            RealmModel realm = session.realms().getRealm(event.getRealmId());
+            if (realm == null) return;
+            UserModel user = session.users().getUserById(realm, event.getUserId());
+            if (user == null || user.isServiceAccount()) return;
+            outbox.markPermanentLockout(session, realm, user.getId());
         }
 
         @Override

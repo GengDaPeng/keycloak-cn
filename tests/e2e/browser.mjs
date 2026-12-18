@@ -2224,11 +2224,15 @@ async function verifySecurityEvents() {
       `${subject} ${eventType} deliveries`);
   }
 
-  // 2. Disable -> profile no-op -> Re-enable (preserves revocationVersion/revokedThrough) -> Admin logout -> Admin reset-password
-  await adminWrite("PUT", "/users/" + mainUser.id, { enabled: false }, 204);
+  // 2. Overlapping same-direction Admin disable -> strictly 1 logical ACCOUNT_DISABLED (2 deliveries) -> profile no-op -> overlapping Admin re-enable -> strictly 1 logical ACCOUNT_ENABLED
+  await Promise.all([
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: false }, 204),
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: false }, 204),
+  ]);
   let log = await waitDeliveries(mainUser.id, "ACCOUNT_DISABLED", 2);
-  const disEntries = log.filter(e => e.claims.subject === mainUser.id && e.claims.eventType === "ACCOUNT_DISABLED");
-  assert.equal(disEntries.length, 2);
+  await new Promise(r => setTimeout(r, 700));
+  const disEntries = (await seceventLog()).filter(e => e.claims.subject === mainUser.id && e.claims.eventType === "ACCOUNT_DISABLED");
+  assert.equal(disEntries.length, 2, "Overlapping Admin disable must emit exactly 1 logical event (2 target deliveries)");
   for (const e of disEntries) {
     const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
       e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
@@ -2244,10 +2248,16 @@ async function verifySecurityEvents() {
   await new Promise(r => setTimeout(r, 700));
   assert.equal((await seceventLog()).length, 2);
 
-  // Re-enable => stateVersion=2, revocationVersion=1 preserved, revokedThrough preserved
-  await adminWrite("PUT", "/users/" + mainUser.id, { enabled: true }, 204);
+  // Overlapping re-enable => strictly 1 logical ACCOUNT_ENABLED (stateVersion=2, revocationVersion=1 preserved)
+  await Promise.all([
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: true }, 204),
+    adminWrite("PUT", "/users/" + mainUser.id, { enabled: true }, 204),
+  ]);
   log = await waitDeliveries(mainUser.id, "ACCOUNT_ENABLED", 2);
-  for (const e of log.filter(x => x.claims.subject === mainUser.id && x.claims.eventType === "ACCOUNT_ENABLED")) {
+  await new Promise(r => setTimeout(r, 700));
+  const enEntries = (await seceventLog()).filter(x => x.claims.subject === mainUser.id && x.claims.eventType === "ACCOUNT_ENABLED");
+  assert.equal(enEntries.length, 2, "Overlapping Admin enable must emit exactly 1 logical event (2 target deliveries)");
+  for (const e of enEntries) {
     const c = verifySeceventJwt(e, e.target === "platform" ? "PLATFORM" : "org_0123456789abcdef01234567",
       e.target === "platform" ? "https://platform.e2e.test" : "https://school-a.e2e.test");
     assert.equal(c.accountStatus, "ENABLED");

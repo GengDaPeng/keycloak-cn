@@ -393,6 +393,11 @@ class SecurityEventsTest {
         cb1.commit();
         assertEquals(1, wakeCount.get());
 
+        // RR-004: Overlapping duplicate disable under lock is deduped (0 new event, 0 version bump)
+        assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_DISABLED, false));
+        assertEquals(1L, states.get(new SubjectSecurityStateId("realm-1", "sub-1")).getStateVersion());
+        assertEquals(1L, states.get(new SubjectSecurityStateId("realm-1", "sub-1")).getRevocationVersion());
+
         // 2. Re-enable preserves revocationVersion and revokedThroughSec
         clock.advance(60);
         var e2 = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true);
@@ -405,13 +410,22 @@ class SecurityEventsTest {
         cb2.rollback();
         assertEquals(1, wakeCount.get()); // rollback did not wake
 
-        // RR-003: Admin re-enable after native permanent brute-force lockout (state was ENABLED) must still emit ACCOUNT_ENABLED
+        // RR-004: Overlapping duplicate enable without permanent lockout is deduped
+        assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true));
+
+        // RR-003 + RR-004: Permanent lockout records single-use marker (zero outbox), first Admin re-enable consumes it, duplicate re-enable is deduped
+        int outboxBeforeLock = outboxes.size();
+        service.markPermanentLockout(kcSession, realm, "sub-1");
+        assertEquals(outboxBeforeLock, outboxes.size());
+        assertTrue(states.get(new SubjectSecurityStateId("realm-1", "sub-1")).isPermanentLockout());
         clock.advance(30);
         var eLockoutRecover = service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true);
         assertNotNull(eLockoutRecover);
         assertEquals(3L, eLockoutRecover.outbox().getStateVersion());
         assertEquals(1L, eLockoutRecover.outbox().getRevocationVersion());
         assertEquals(e1.outbox().getRevokedThroughSec(), eLockoutRecover.outbox().getRevokedThroughSec());
+        assertFalse(states.get(new SubjectSecurityStateId("realm-1", "sub-1")).isPermanentLockout());
+        assertNull(service.captureEvent(kcSession, realm, "sub-1", SecurityEventOutboxService.TYPE_ENABLED, true));
 
         // 3. SESSIONS_REVOKED keeps stateVersion=3, increments revocationVersion=2
         clock.advance(60);
@@ -470,6 +484,7 @@ class SecurityEventsTest {
         when(realms.getRealm("r1")).thenReturn(realm);
         when(users.getUserById(realm, "u1")).thenReturn(user);
         when(users.getUserById(realm, "svc1")).thenReturn(svcUser);
+        when(user.getId()).thenReturn("u1");
         when(user.isEnabled()).thenReturn(false);
         when(user.isServiceAccount()).thenReturn(false);
         when(svcUser.isServiceAccount()).thenReturn(true);
@@ -508,6 +523,14 @@ class SecurityEventsTest {
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/u1/logout", Map.of(), null), false);
         listener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/u1/reset-password", Map.of(), null), false);
         verify(outbox, times(2)).captureEvent(session, realm, "u1", SecurityEventOutboxService.TYPE_SESSIONS_REVOKED, false);
+
+        // Native permanent lockout event records marker only (zero captureEvent)
+        var lockEv = new Event();
+        lockEv.setType(EventType.USER_DISABLED_BY_PERMANENT_LOCKOUT);
+        lockEv.setRealmId("r1");
+        lockEv.setUserId("u1");
+        listener.onEvent(lockEv);
+        verify(outbox).markPermanentLockout(session, realm, "u1");
     }
 
     private static AdminEvent adminEvent(ResourceType rt, OperationType op, String path, Map<String, String> details, String error) {
