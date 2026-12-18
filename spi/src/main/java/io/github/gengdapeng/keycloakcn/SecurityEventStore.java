@@ -101,17 +101,20 @@ final class SecurityEventStore {
             String subject,
             boolean currentUserEnabled,
             boolean lockUserRow) {
+        EntityManager em = entityManager(session);
         if (lockUserRow) {
-            EntityManager em = entityManager(session);
             String realmId = realm.getId();
             // Admin logout dirties user_entity.not_before before firing AdminEvent, so lock user_entity
-            // BEFORE cn:sec-state. Admin reset-password passes lockUserRow=false because it holds credential
-            // locks and never dirties user_entity, keeping a strict acyclic DAG:
-            // user_entity -> credential / cn:sec-op -> cn:sec-state (RR-020 / RR-023 / D-1313).
+            // BEFORE cn:sec-state.
             CommittedEnabledState preTx = committedEnabledReader.lockAndRead(em, realmId, subject);
             if (!preTx.userExists()) {
                 return null;
             }
+        } else {
+            // Admin reset-password: flush any deferred credential / required-action SQL BEFORE acquiring
+            // cn:sec-state so credential row locks always precede cn:sec-state (user_entity -> credential -> cn:sec-state),
+            // and any concurrent-delete persistence failure aborts cleanly without ghost outbox rows (RR-025 / D-1313 Rev. 2).
+            em.flush();
         }
         return recordTransition(session, realm, config, subject, SecurityEventModels.EventType.SESSIONS_REVOKED, currentUserEnabled, null, false);
     }

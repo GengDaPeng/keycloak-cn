@@ -966,12 +966,27 @@ class SecurityEventOutboxAndListenerTest {
         assertEquals("user_entity_for_update", lockOrder.getFirst(),
                 "Admin logout must lock user_entity BEFORE cn:sec-state advisory lock (RR-020)");
 
-        // RR-023: Admin reset-password (lockUserRow=false) must NOT lock user_entity after credential locks!
+        // RR-023 / RR-025: Admin reset-password (lockUserRow=false) must flush deferred credential SQL
+        // BEFORE acquiring cn:sec-state (and must NOT reverse-lock user_entity)!
+        doAnswer(inv -> {
+            lockOrder.add("em_flush");
+            if (failFlush) throw new jakarta.persistence.OptimisticLockException("concurrent delete");
+            return null;
+        }).when(em).flush();
+        doAnswer(inv -> {
+            if (inv.getArgument(0) == SubjectSecurityStateEntity.class) {
+                lockOrder.add("cn_sec_state_lock");
+            }
+            return findEntity(inv.getArgument(0), inv.getArgument(1));
+        }).when(em).find(any(Class.class), any(), any(LockModeType.class));
+
         lockOrder.clear();
         var resetRevoked = orderedStore.recordSessionsRevoked(session, realm, config.forRealm(realm), "user-1", false, false);
         assertNotNull(resetRevoked);
         assertFalse(lockOrder.contains("user_entity_for_update"),
                 "Admin reset-password must NOT reverse-lock user_entity after credential locks (RR-023)");
+        assertTrue(lockOrder.indexOf("em_flush") >= 0 && lockOrder.indexOf("em_flush") < lockOrder.indexOf("cn_sec_state_lock"),
+                "Admin reset-password must flush deferred credential SQL BEFORE acquiring cn:sec-state (RR-025)");
 
         // Verify listener passes lockUserRow=true for logout and lockUserRow=false for reset-password
         var orderedListener = new SecurityEventListenerProvider(session, config, orderedStore);
@@ -981,6 +996,16 @@ class SecurityEventOutboxAndListenerTest {
         lockOrder.clear();
         orderedListener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/reset-password", null), false);
         assertFalse(lockOrder.contains("user_entity_for_update"));
+        assertTrue(lockOrder.indexOf("em_flush") < lockOrder.indexOf("cn_sec_state_lock"));
+
+        // If em.flush() on reset-password fails due to concurrent DELETE, abort transaction with ZERO ghost outbox rows!
+        int outboxBefore = outbox.size();
+        failFlush = true;
+        assertThrows(jakarta.persistence.OptimisticLockException.class, () ->
+                orderedListener.onEvent(adminEvent(ResourceType.USER, OperationType.ACTION, "users/user-1/reset-password", null), false));
+        assertEquals(outboxBefore, outbox.size(), "Failed pre-lock flush must write zero ghost SESSIONS_REVOKED rows");
+        verify(jpaTx, atLeastOnce()).setRollbackOnly();
+        failFlush = false;
 
         // If concurrent DELETE removed user_entity while waiting on FOR UPDATE, flip and logout return null cleanly
         var deletedStore = new SecurityEventStore(clock, wakeupCount::incrementAndGet,

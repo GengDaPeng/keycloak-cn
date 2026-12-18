@@ -340,8 +340,91 @@ SELECT count(*) || ',' || min(id) FROM credential WHERE user_id = :'sid' AND typ
 SQL
 )
 [[ "${hist_after%%,*}" == "1" && "${hist_after#*,}" != "$hist_before" ]]
-node "$runner/browser.mjs" --verify-rr020-3way | tee -a "$artifacts/browser.log"
-node "$runner/browser.mjs" --verify-rr023-reset-delete | tee -a "$artifacts/browser.log"
+# Control check proving passwordHistory(3)->(2) prunes credential password-history 2->1 and (3)->(1) prunes 2->0 in PostgreSQL!
+ctrl2=$(node "$runner/browser.mjs" --setup-prune-ctrl h2 | tail -n 1)
+[[ "$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$ctrl2" <<< "SELECT count(*) FROM credential WHERE user_id = :'sid' AND type = 'password-history';")" == "2" ]]
+node "$runner/browser.mjs" --exec-prune-ctrl "$ctrl2" "passwordHistory(2)"
+[[ "$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$ctrl2" <<< "SELECT count(*) FROM credential WHERE user_id = :'sid' AND type = 'password-history';")" == "1" ]]
+
+ctrl1=$(node "$runner/browser.mjs" --setup-prune-ctrl h1 | tail -n 1)
+[[ "$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$ctrl1" <<< "SELECT count(*) FROM credential WHERE user_id = :'sid' AND type = 'password-history';")" == "2" ]]
+node "$runner/browser.mjs" --exec-prune-ctrl "$ctrl1" "passwordHistory(1)"
+[[ "$(docker exec -i "$db" psql -XAt -v ON_ERROR_STOP=1 -U keycloak -d keycloak -v sid="$ctrl1" <<< "SELECT count(*) FROM credential WHERE user_id = :'sid' AND type = 'password-history';")" == "0" ]]
+
+# Run 18-user live concurrency suite (RR-020 3-way, RR-023 early-pruning reset/DELETE, RR-025 deferred reset/DELETE)
+node "$runner/browser.mjs" --verify-concurrency-suite "$artifacts/race-subjects.json" | tee -a "$artifacts/browser.log"
+
+# Authoritative PostgreSQL state, contiguous outbox version, tombstone, delivery & competing-reset assertions (D-1313 Rev. 2)
+race_sql_ok=0
+for ((i = 0; i < 15; i++)); do
+  if python3 - "$db" "$artifacts/race-subjects.json" <<'PY'
+import json, subprocess, sys
+db, manifest_path = sys.argv[1], sys.argv[2]
+manifest = json.load(open(manifest_path, encoding="utf-8"))
+all_subs = manifest["threeWay"] + manifest["resetPrune"] + manifest["resetDefer"]
+assert len(all_subs) == 18
+in_list = ",".join("'" + s + "'" for s in all_subs)
+
+def psql_rows(sql):
+    out = subprocess.check_output(
+        ["docker", "exec", db, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "keycloak", "-d", "keycloak", "-c", sql],
+        text=True,
+    ).strip()
+    return [line.split("|") for line in out.splitlines() if line]
+
+# 1. All 18 users removed from user_entity
+assert psql_rows(f"SELECT count(*) FROM user_entity WHERE id IN ({in_list})") == [["0"]]
+
+# 2. All 18 subjects have terminal DELETED state + contiguous state_version & revocation_version + highest row = ACCOUNT_DELETED
+rows = psql_rows(f"""
+  SELECT s.subject, s.account_status, s.state_version, s.revocation_version,
+         count(o.event_id), count(DISTINCT o.state_version), max(o.state_version), min(o.state_version),
+         count(DISTINCT o.revocation_version), max(o.revocation_version),
+         count(*) FILTER (WHERE o.event_type = 'ACCOUNT_DELETED'),
+         count(*) FILTER (WHERE o.event_type = 'SESSIONS_REVOKED'),
+         (SELECT o2.event_type FROM cn_security_event_outbox o2
+          WHERE o2.subject = s.subject ORDER BY o2.state_version DESC, o2.revocation_version DESC LIMIT 1)
+  FROM cn_subject_security_state s
+  JOIN cn_security_event_outbox o ON o.subject = s.subject
+  WHERE s.subject IN ({in_list})
+  GROUP BY s.subject, s.account_status, s.state_version, s.revocation_version
+""")
+assert len(rows) == 18, f"expected 18 state rows, got {len(rows)}"
+by_sub = {}
+for r in rows:
+    sub, status, sv, rv, ev_cnt, dist_sv, max_sv, min_sv, dist_rv, max_rv, del_cnt, sr_cnt, top_type = r
+    sv, rv, ev_cnt, dist_sv, max_sv, min_sv, dist_rv, max_rv, del_cnt, sr_cnt = map(int, (sv, rv, ev_cnt, dist_sv, max_sv, min_sv, dist_rv, max_rv, del_cnt, sr_cnt))
+    assert status == "DELETED", f"{sub}: status={status}"
+    assert min_sv == 1 and max_sv == sv and dist_sv == sv, f"{sub}: non-contiguous state_version ({min_sv}..{max_sv}, dist={dist_sv}, state={sv})"
+    assert max_rv == rv and dist_rv == rv and ev_cnt == rv, f"{sub}: non-contiguous revocation_version (max={max_rv}, dist={dist_rv}, ev={ev_cnt}, state={rv})"
+    assert del_cnt == 1 and top_type == "ACCOUNT_DELETED", f"{sub}: del_cnt={del_cnt}, top={top_type}"
+    by_sub[sub] = (sv, rv, sr_cnt)
+
+# 3. Every outbox row of all 18 subjects has exactly 2 DELIVERED deliveries with non-null auditRef
+undelivered = psql_rows(f"""
+  SELECT count(*) FROM cn_security_event_outbox o
+  WHERE o.subject IN ({in_list})
+    AND (SELECT count(*) FROM cn_security_event_delivery d
+         WHERE d.event_id = o.event_id AND d.status = 'DELIVERED' AND d.receiver_audit_ref IS NOT NULL) <> 2
+""")
+if undelivered != [["0"]]:
+    sys.exit(2)
+
+# 4. At least 1 early-pruning subject committed competing reset-password (4 SESSIONS_REVOKED -> sv=2, rv=5)
+assert any(by_sub[s][0] == 2 and by_sub[s][1] == 5 and by_sub[s][2] == 4 for s in manifest["resetPrune"]), \
+    f"no resetPrune subject showed competing SESSIONS_REVOKED before ACCOUNT_DELETED: {[by_sub[s] for s in manifest['resetPrune']]}"
+# 5. At least 1 deferred-update subject committed competing reset-password (2 SESSIONS_REVOKED -> sv=2, rv=3)
+assert any(by_sub[s][0] == 2 and by_sub[s][1] == 3 and by_sub[s][2] == 2 for s in manifest["resetDefer"]), \
+    f"no resetDefer subject showed competing SESSIONS_REVOKED before ACCOUNT_DELETED: {[by_sub[s] for s in manifest['resetDefer']]}"
+print("PASS PostgreSQL authoritative check: 18/18 race users DELETED, contiguous state/revocation versions, 2/2 DELIVERED per event, competing prune & defer SESSIONS_REVOKED observed before ACCOUNT_DELETED")
+PY
+  then
+    race_sql_ok=1
+    break
+  fi
+  sleep 1
+done
+[[ "$race_sql_ok" == 1 ]]
 
 # Verify transactional rollback on outbox failure emits zero state/outbox/delivery rows and keeps user enabled.
 docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U keycloak -d keycloak <<'SQL'
@@ -377,7 +460,10 @@ badcfg_state=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "
 # PostgreSQL accumulates deadlocks per database. The sandbox starts with an empty dedicated database.
 deadlocks=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
 [[ "$deadlocks" == 0 ]]
-! docker logs "$db" 2>&1 | grep -qi 'deadlock detected'
+if docker logs "$db" 2>&1 | grep -qi 'deadlock detected'; then
+  echo "FAIL: PostgreSQL deadlock detected in logs" >&2
+  exit 1
+fi
 shared_owners=$(docker exec "$db" psql -XAt -U keycloak -d keycloak -c "SELECT count(DISTINCT a.user_id) FROM user_attribute a JOIN user_entity u ON u.id=a.user_id JOIN realm r ON r.id=u.realm_id WHERE r.name='cn-example' AND a.name='phone_number' AND a.value='13900001300'")
 [[ "$shared_owners" == 1 ]]
 docker logs "$db" 2>&1 | grep -F 'violates check constraint "e2e_reject_revision"' >/dev/null
