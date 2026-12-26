@@ -1,8 +1,8 @@
 # Keycloak CN
 
-面向中国大陆部署的 Keycloak 26.8.3 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
+面向中国大陆部署的 Keycloak 26.8.4 扩展。提供中文登录主题、手机号短信认证、离线图形验证码，以及微信开放平台、钉钉、企业微信和飞书登录。
 
-Keycloak CN extends Keycloak 26.8.3 with an offline Chinese login theme, mainland China phone verification, Tencent Cloud, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
+Keycloak CN extends Keycloak 26.8.4 with an offline Chinese login theme, mainland China phone verification, Tencent Cloud, Aliyun and webhook SMS delivery, and identity brokering for WeChat, DingTalk, WeCom, and Feishu. Licensed under Apache-2.0.
 
 | 功能 | 默认行为 |
 | --- | --- |
@@ -31,12 +31,12 @@ Compose 导入 [中文示例 Realm](examples/realm-cn-example.json)。`docker co
 **生产导入前务必移除 `realm-cn-example.json` 中的 `users` 示例测试账号段。** 该段会创建带有公开口令的启用账号。
 
 1. 从 [GitHub Releases](https://github.com/GengDaPeng/keycloak-cn/releases) 下载同一版本的 SPI、主题 JAR 和 `SHA256SUMS.txt`，运行 `sha256sum -c SHA256SUMS.txt`。
-2. 将两个 JAR 放到 Keycloak **26.8.3** 的 `providers/`，执行 `bin/kc.sh build --db=postgres --health-enabled=true`，然后按部署参数运行 `bin/kc.sh start --optimized`（管理健康端口 `:9000/health/ready` 可直接探活）。
+2. 将两个 JAR 放到 Keycloak **26.8.4** 的 `providers/`，执行 `bin/kc.sh build --db=postgres --health-enabled=true`，然后按部署参数运行 `bin/kc.sh start --optimized`（管理健康端口 `:9000/health/ready` 可直接探活）。
 3. 导入示例 Realm，或选择登录主题 `keycloak-cn`，启用国际化并设置默认语言 `zh-CN`。
 4. 在 **Authentication → Flows** 配置浏览器流。保留顶层 Cookie、Identity Provider Redirector 和 Forms 子流程为 `ALTERNATIVE`。在 Forms 内加入 `CN Password & SMS Login`（`cn-login`），设为 `REQUIRED`。在 Bindings 将该流程绑定为 Browser Flow。
 5. 如需独立图形验证码，将 `CN Offline CAPTCHA` 放在要保护的步骤之前，两者设为 `REQUIRED`。自定义 CSP 时，在 `img-src` 中允许 `data:`。
 
-发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.3-cn.1`，或跟随大版本滚动标签如 `26`。
+发行镜像位于 `ghcr.io/gengdapeng/keycloak-cn`，使用精确标签如 `v26.8.4-cn.1`，或跟随大版本滚动标签如 `26`。
 
 ## 密码登录的账号标识
 

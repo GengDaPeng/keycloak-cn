@@ -23,7 +23,7 @@ export default defineConfig({
                 for (const asset of ["css", "img", "resources-common"]) {
                     await rm(resources + "/" + asset, { recursive: true });
                 }
-                // Vendored verbatim from org.keycloak:keycloak-themes:26.8.3
+                // Vendored verbatim from org.keycloak:keycloak-themes:26.8.4
                 // (theme/base/login/resources/js/authChecker.js), including wallet polling.
                 await copyFile(
                     projectDirPath + "/src/login/upstream/authChecker.js",
